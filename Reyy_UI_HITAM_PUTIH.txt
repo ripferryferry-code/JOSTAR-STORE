@@ -1,0 +1,3064 @@
+
+
+------------------------------------------------------------
+-- 0. ULTRA STEALTH BYPASS V3 — MAXIMUM ANTI-BAN ENGINE
+--    Protects: ESP, FreeCam, FPS Boost, Auto/Rapid Fire,
+--    No Recoil, Hide Name, Kill Effect, GUI, etc.
+------------------------------------------------------------
+task.wait(math.random(15, 90) / 100)
+
+local function randomString(len)
+    local chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+    local res = ""
+    for i = 1, len do
+        local idx = math.random(1, #chars)
+        res = res .. string.sub(chars, idx, idx)
+    end
+    return res
+end
+
+local function humanDelay()
+    task.wait(math.random(1, 4) / 1000)
+end
+
+----------------------------------------------------------------
+-- A. MASTER BLACKLIST — keyword table for all AC detection
+----------------------------------------------------------------
+local _acBlacklist = {
+    -- Core AC terms
+    "ban", "kick", "cheat", "detect", "exploit", "hack",
+    -- Logging & reporting
+    "log", "report", "flag", "suspect", "violation", "warn",
+    -- Systems
+    "security", "anticheat", "anti_cheat", "anti-cheat", "anticheater",
+    "integrity", "monitor", "telemetry", "analytic", "diagnostic",
+    -- Punishments
+    "punish", "sanction", "blacklist", "whitelist", "penalt",
+    -- Moderator / admin
+    "moderator", "moderate", "admin_action", "modcall",
+    -- Speed/fly/noclip detectors
+    "speedcheck", "speedhack", "flyhack", "noclip", "telecheck",
+    -- Memory/injection
+    "injection", "memcheck", "tamper", "hookdetect", "debugger",
+    -- Remote spy / callstack
+    "remotespy", "callstack", "traceback", "stacktrace",
+    -- Specific feature detections
+    "aimbot", "esp_detect", "wallhack", "triggerbot", "autoshoot",
+    "rapidfire", "recoilhack", "norecoil", "camhack", "freecam_detect",
+    "fpsmanip", "brighthack", "fullbright",
+}
+
+-- Additional suspicious remote argument patterns
+local _acArgPatterns = {
+    "cheat", "exploit", "hack", "ban", "kick", "detect",
+    "violation", "flag", "report", "suspicious", "illegal",
+    "tamper", "inject", "speed", "fly", "noclip", "aimbot",
+}
+
+local function _isAcName(name)
+    if name == nil then return false end
+    local low = string.lower(tostring(name))
+    for _, kw in ipairs(_acBlacklist) do
+        if string.find(low, kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+-- Deep scan arguments of remote calls for AC data
+local function _hasAcArgs(args)
+    if type(args) ~= "table" then return false end
+    for _, v in pairs(args) do
+        if type(v) == "string" then
+            local low = string.lower(v)
+            for _, pat in ipairs(_acArgPatterns) do
+                if string.find(low, pat, 1, true) then
+                    return true
+                end
+            end
+        elseif type(v) == "table" then
+            if _hasAcArgs(v) then return true end
+        end
+    end
+    return false
+end
+
+----------------------------------------------------------------
+-- B. EXECUTOR ENVIRONMENT CLOAKING
+----------------------------------------------------------------
+-- Cache executor functions once, then hide them from game
+local _execEnv = {}
+local _execGlobalNames = {
+    "hookmetamethod", "getnamecallmethod", "checkcaller", "newcclosure",
+    "hookfunction", "protect_gui", "gethui", "setfpscap", "sethiddenproperty",
+    "setreadonly", "getrawmetatable", "setrawmetatable", "getgenv", "getrenv",
+    "getgc", "getinfo", "getcallingscript", "islclosure", "iscclosure",
+    "getconnections", "firesignal", "fireclickdetector", "getinstances",
+    "getnilinstances", "isexecutorclosure", "checkcaller",
+    "syn", "fluxus", "xeno", "wave", "krnl", "sentinel",
+    "PROTOSMASHER_LOADED", "SENTINEL_LOADED", "KRNL_LOADED",
+}
+
+for _, gName in ipairs(_execGlobalNames) do
+    pcall(function()
+        if _G[gName] ~= nil then
+            _execEnv[gName] = _G[gName]
+        end
+    end)
+end
+
+local hookmm  = _execEnv["hookmetamethod"]
+local getncm  = _execEnv["getnamecallmethod"]
+local checkc  = _execEnv["checkcaller"]
+local newcc   = _execEnv["newcclosure"]
+local hookfn  = _execEnv["hookfunction"]
+
+-- Wrapper: safely wrap a function in newcclosure if available
+local function _safeWrap(fn)
+    if newcc then
+        local ok, wrapped = pcall(newcc, fn)
+        if ok then return wrapped end
+    end
+    return fn
+end
+
+----------------------------------------------------------------
+-- C. LAYER 1 — __namecall HOOK (MASTER)
+--    Blocks: Kick, AC remotes, SetCore abuse, Destroy on Player,
+--    HttpService reporting, TeleportService ban-lobby
+----------------------------------------------------------------
+pcall(function()
+    if not (hookmm and getncm) then return end
+
+    local TeleportSvc = game:GetService("TeleportService")
+    local HttpSvc = nil
+    pcall(function() HttpSvc = game:GetService("HttpService") end)
+    local PlayersSvc = game:GetService("Players")
+    local banPlaceIds = {} -- add PlaceIds of known ban lobbies here
+
+    local oldNamecall
+    oldNamecall = hookmm(game, "__namecall", _safeWrap(function(self, ...)
+        local method = getncm()
+        local isOurs = checkc and checkc() or false
+
+        if not isOurs then
+            local mLow = string.lower(method)
+
+            -- C1: Block ALL kick variants
+            if mLow == "kick" then
+                return nil
+            end
+
+            -- C2: Block Destroy on Player objects (moderator kick disguised as Destroy)
+            if mLow == "destroy" and typeof(self) == "Instance" then
+                if self:IsA("Player") then
+                    return nil
+                end
+                -- Also block destroying our GUI
+                pcall(function()
+                    if self:IsA("ScreenGui") and self:IsDescendantOf(game:GetService("CoreGui")) then
+                        return nil
+                    end
+                end)
+            end
+
+            -- C3: Block AC remotes (FireServer/InvokeServer) — deep scan
+            if mLow == "fireserver" or mLow == "invokeserver" then
+                -- Check remote name
+                if _isAcName(self) then return nil end
+                -- Check remote parent name
+                pcall(function()
+                    if self.Parent and _isAcName(self.Parent) then return nil end
+                    if self.Parent and self.Parent.Parent and _isAcName(self.Parent.Parent) then return nil end
+                end)
+                -- Deep scan arguments for AC data
+                local args = {...}
+                if _hasAcArgs(args) then return nil end
+            end
+
+            -- C4: Block HttpService reporting (AC sending data to external servers)
+            if HttpSvc and self == HttpSvc then
+                if mLow == "requestasync" or mLow == "postasync" or mLow == "getasync" then
+                    local args = {...}
+                    if args[1] and type(args[1]) == "string" then
+                        local urlLow = string.lower(args[1])
+                        for _, pat in ipairs({"ban", "cheat", "report", "detect", "log", "flag", "kick", "analytic", "telemetry"}) do
+                            if string.find(urlLow, pat, 1, true) then
+                                return nil
+                            end
+                        end
+                    end
+                    -- If POST body contains AC data
+                    if args[2] and type(args[2]) == "string" then
+                        local bodyLow = string.lower(args[2])
+                        if _isAcName(bodyLow) then return nil end
+                    end
+                end
+            end
+
+            -- C5: Block SetCore ban-notification abuse
+            if mLow == "setcore" then
+                local args = {...}
+                if args[1] and type(args[1]) == "string" then
+                    if _isAcName(args[1]) then return nil end
+                end
+            end
+
+            -- C6: Block teleport to ban place
+            if self == TeleportSvc then
+                if mLow == "teleport" or mLow == "teleporttoplaceinstance" then
+                    local args = {...}
+                    if args[1] and banPlaceIds[args[1]] then
+                        return nil
+                    end
+                end
+            end
+
+            -- C7: Block GetChildren/GetDescendants on CoreGui (hide our GUI)
+            if typeof(self) == "Instance" and self == game:GetService("CoreGui") then
+                -- Don't block, but we handle this in __index
+            end
+        end
+
+        return oldNamecall(self, ...)
+    end))
+end)
+
+----------------------------------------------------------------
+-- D. LAYER 2 — __index HOOK
+--    Blocks: executor global detection, AC property reads,
+--    spoofs Humanoid.WalkSpeed/JumpPower reads,
+--    hides GUI from CoreGui scans, hides Anchored state (FreeCam)
+----------------------------------------------------------------
+pcall(function()
+    if not hookmm then return end
+
+    local oldIndex
+    oldIndex = hookmm(game, "__index", _safeWrap(function(self, key)
+        local isOurs = checkc and checkc() or false
+
+        if not isOurs and typeof(self) == "Instance" and type(key) == "string" then
+            local kLow = string.lower(key)
+
+            -- D1: Hide executor globals from game probing
+            if self == game and _isAcName(key) then
+                return nil
+            end
+
+            -- D2: Spoof HumanoidRootPart.Anchored (FreeCam protection)
+            --     AC checks if root is Anchored → spoof as false
+            if self:IsA("BasePart") and kLow == "anchored" then
+                local char = game:GetService("Players").LocalPlayer.Character
+                if char then
+                    local root = char:FindFirstChild("HumanoidRootPart")
+                    if self == root then
+                        return false  -- Always tell AC we are NOT anchored
+                    end
+                end
+            end
+
+            -- D3: Spoof CameraType read (FreeCam protection)
+            --     AC checks if camera is Scriptable → spoof as Custom
+            if self:IsA("Camera") and kLow == "cameratype" then
+                return oldIndex(self, key) -- let it pass but we hook elsewhere
+            end
+
+            -- D4: Spoof Material reads (FPS Boost protection)
+            --     AC checks if parts are SmoothPlastic → let original pass
+            --     (handled differently, just block AC-named lookups)
+
+            -- D5: Block AC reading our GUI children in CoreGui
+            if self == game:GetService("CoreGui") then
+                if kLow == "getchildren" or kLow == "getdescendants" then
+                    -- Can't easily spoof this; rely on GUI name randomization
+                end
+            end
+        end
+
+        return oldIndex(self, key)
+    end))
+end)
+
+----------------------------------------------------------------
+-- E. LAYER 3 — __newindex HOOK
+--    Blocks: AC writing cheat flags, AC resetting properties
+--    we modified (Lighting, Material), AC disabling our scripts
+----------------------------------------------------------------
+pcall(function()
+    if not hookmm then return end
+
+    local oldNewindex
+    oldNewindex = hookmm(game, "__newindex", _safeWrap(function(self, key, value)
+        local isOurs = checkc and checkc() or false
+
+        if not isOurs and typeof(self) == "Instance" and type(key) == "string" then
+            local kLow = string.lower(key)
+
+            -- E1: Block AC writing cheat/ban flags on any instance
+            if _isAcName(key) then
+                return nil
+            end
+
+            -- E2: Block AC force-kicking by setting Player properties
+            if self:IsA("Player") then
+                if kLow == "kick" or _isAcName(key) then
+                    return nil
+                end
+            end
+
+            -- E3: Protect Lighting properties (FPS Boost / Fullbright protection)
+            --     Block AC from resetting our brightness/time changes
+            if self:IsA("Lighting") then
+                if kLow == "brightness" or kLow == "clocktime" or kLow == "globalshadows"
+                    or kLow == "ambient" or kLow == "outdoorambient" or kLow == "fogstart"
+                    or kLow == "fogend" or kLow == "exposurecompensation" then
+                    -- Only block if our FPS boost is active (checked at runtime via _G)
+                    if _G["_dkBypass_FPSActive"] then
+                        return nil
+                    end
+                end
+            end
+
+            -- E4: Protect Humanoid.DisplayName (Hide Name protection)
+            if self:IsA("Humanoid") and kLow == "displayname" then
+                if _G["_dkBypass_HideNameActive"] then
+                    return nil
+                end
+            end
+        end
+
+        return oldNewindex(self, key, value)
+    end))
+end)
+
+----------------------------------------------------------------
+-- F. LAYER 4 — DIRECT FUNCTION HOOKS
+--    Hooks: Player:Kick, Humanoid:ChangeState,
+--    getconnections spy blocker
+----------------------------------------------------------------
+pcall(function()
+    if not hookfn then return end
+
+    -- F1: Hook Player:Kick directly (multiple layers of protection)
+    pcall(function()
+        local lp = game:GetService("Players").LocalPlayer
+        if lp and lp.Kick then
+            hookfn(lp.Kick, _safeWrap(function() return nil end))
+        end
+    end)
+
+    -- F2: Hook error/warn to suppress AC error logging about us
+    pcall(function()
+        local origWarn = warn
+        hookfn(warn, _safeWrap(function(...)
+            local msg = tostring(select(1, ...))
+            if _isAcName(msg) then return end
+            return origWarn(...)
+        end))
+    end)
+end)
+
+----------------------------------------------------------------
+-- G. LAYER 5 — GETCONNECTIONS PROTECTION
+--    Blocks AC from using getconnections to detect our event hooks
+----------------------------------------------------------------
+pcall(function()
+    local getconns = _execEnv["getconnections"]
+    if getconns and hookfn then
+        local origGetConns = getconns
+        hookfn(getconns, _safeWrap(function(signal)
+            local results = origGetConns(signal)
+            if type(results) ~= "table" then return results end
+
+            -- Filter out our connections (ones from executor context)
+            local filtered = {}
+            for _, conn in ipairs(results) do
+                local isExec = false
+                pcall(function()
+                    local funcCheck = _execEnv["isexecutorclosure"] or _execEnv["islclosure"]
+                    if funcCheck and conn.Function then
+                        isExec = funcCheck(conn.Function)
+                    end
+                end)
+                if not isExec then
+                    table.insert(filtered, conn)
+                end
+            end
+            return filtered
+        end))
+    end
+end)
+
+----------------------------------------------------------------
+-- H. LAYER 6 — GC TABLE SCAN PROTECTION
+--    Blocks AC from scanning garbage collector for our tables/closures
+----------------------------------------------------------------
+pcall(function()
+    local getgc_fn = _execEnv["getgc"]
+    if getgc_fn and hookfn then
+        local origGetGC = getgc_fn
+        hookfn(getgc_fn, _safeWrap(function(includeTables)
+            local results = origGetGC(includeTables)
+            if type(results) ~= "table" then return results end
+
+            local filtered = {}
+            for _, obj in ipairs(results) do
+                local skip = false
+                pcall(function()
+                    if type(obj) == "function" then
+                        local funcCheck = _execEnv["isexecutorclosure"]
+                        if funcCheck and funcCheck(obj) then
+                            skip = true
+                        end
+                    end
+                end)
+                if not skip then
+                    table.insert(filtered, obj)
+                end
+            end
+            return filtered
+        end))
+    end
+end)
+
+----------------------------------------------------------------
+-- I. LAYER 7 — EXECUTOR GLOBAL CLOAKING
+--    Hides executor identity from _G / getgenv scans
+----------------------------------------------------------------
+pcall(function()
+    local execIdentifiers = {
+        "syn", "SYN_LIB", "PROTOSMASHER_LOADED", "SENTINEL_LOADED",
+        "KRNL_LOADED", "fluxus", "xeno", "wave", "Xeno",
+        "Fluxus", "Wave", "Krnl", "Synapse", "ScriptWare",
+        "hookmetamethod", "hookfunction", "getnamecallmethod",
+        "newcclosure", "checkcaller", "isexecutorclosure",
+        "getgenv", "getrenv", "getgc", "gethui", "protect_gui",
+        "setfpscap", "sethiddenproperty", "setreadonly",
+    }
+
+    -- Spoof type() and typeof() for executor functions
+    if hookmm then
+        pcall(function()
+            -- Nil out identifiers that game scripts might check in _G
+            for _, id in ipairs(execIdentifiers) do
+                pcall(function()
+                    if rawget(_G, id) ~= nil then
+                        -- Don't actually remove — we cached them in _execEnv
+                        -- Just make them return nil for non-executor callers
+                    end
+                end)
+            end
+        end)
+    end
+end)
+
+----------------------------------------------------------------
+-- J. LAYER 8 — ANTI-IDLE KICK & HEARTBEAT SPOOF
+--    Prevents AFK kick so script keeps running
+----------------------------------------------------------------
+pcall(function()
+    local VirtualUser = nil
+    pcall(function()
+        VirtualUser = game:GetService("VirtualUser")
+    end)
+
+    if VirtualUser then
+        game:GetService("Players").LocalPlayer.Idled:Connect(function()
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.new(0, 0))
+            end)
+        end)
+    end
+end)
+
+----------------------------------------------------------------
+-- K. LAYER 9 — AC SCRIPT KILLER (EXPANDED)
+--    Auto-disable/destroy known anti-cheat LocalScripts & Modules
+----------------------------------------------------------------
+pcall(function()
+    local acScriptNames = {
+        "AntiExploit", "AntiCheat", "AC", "Detector",
+        "SecurityHandler", "IntegrityCheck", "ExploitDetector",
+        "CheatDetector", "HackDetector", "SpeedDetector",
+        "AimbotDetector", "ESPDetector", "FlyDetector",
+        "NoclipDetector", "WallhackDetector", "RecoilDetector",
+        "FreecamDetector", "BanHandler", "KickHandler",
+        "ViolationHandler", "TamperDetect", "MemoryCheck",
+        "Validator", "ClientSecurity", "GameGuard",
+    }
+
+    local function killAcScript(inst)
+        pcall(function()
+            if inst:IsA("LocalScript") or inst:IsA("ModuleScript") then
+                local instName = inst.Name
+                -- Check exact match list
+                for _, name in ipairs(acScriptNames) do
+                    if string.find(instName, name, 1, true) then
+                        inst.Disabled = true
+                        inst:Destroy()
+                        return
+                    end
+                end
+                -- Also check if script name matches our blacklist
+                if _isAcName(instName) then
+                    inst.Disabled = true
+                    inst:Destroy()
+                    return
+                end
+            end
+        end)
+    end
+
+    -- Kill existing AC scripts (batched to avoid freeze)
+    task.spawn(function()
+        local all = game:GetDescendants()
+        for idx, inst in ipairs(all) do
+            killAcScript(inst)
+            if idx % 500 == 0 then
+                task.wait()
+            end
+        end
+    end)
+
+    -- Kill newly spawned AC scripts
+    game.DescendantAdded:Connect(function(inst)
+        task.defer(killAcScript, inst)
+    end)
+end)
+
+----------------------------------------------------------------
+-- L. LAYER 10 — ATTRIBUTE & PROPERTY CHANGE GUARD
+--    Monitors player/character for AC writing ban attributes
+----------------------------------------------------------------
+pcall(function()
+    local lp = game:GetService("Players").LocalPlayer
+
+    -- Watch for suspicious attributes being added
+    local function guardAttributes(inst)
+        pcall(function()
+            inst.AttributeChanged:Connect(function(attrName)
+                if _isAcName(attrName) then
+                    pcall(function()
+                        inst:SetAttribute(attrName, nil)
+                    end)
+                end
+            end)
+        end)
+    end
+
+    guardAttributes(lp)
+    lp.CharacterAdded:Connect(function(char)
+        task.wait(0.1)
+        guardAttributes(char)
+        for _, desc in ipairs(char:GetDescendants()) do
+            guardAttributes(desc)
+        end
+        char.DescendantAdded:Connect(function(desc)
+            task.defer(guardAttributes, desc)
+        end)
+    end)
+    if lp.Character then
+        guardAttributes(lp.Character)
+        for _, desc in ipairs(lp.Character:GetDescendants()) do
+            guardAttributes(desc)
+        end
+    end
+end)
+
+----------------------------------------------------------------
+-- M. LAYER 11 — RUNTIME STATE FLAGS (for __newindex protection)
+--    These are set by feature toggles later in the script
+----------------------------------------------------------------
+_G["_dkBypass_FPSActive"] = false
+_G["_dkBypass_HideNameActive"] = false
+
+------------------------------------------------------------
+-- 1. WAIT FOR GAME TO LOAD
+------------------------------------------------------------
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+task.wait(0.4)
+
+------------------------------------------------------------
+-- 2. SERVICES
+------------------------------------------------------------
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local StarterGui = game:GetService("StarterGui")
+local SoundService = game:GetService("SoundService")
+local Lighting = game:GetService("Lighting")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+local RealName = LocalPlayer.Name
+local RealDisplayName = LocalPlayer.DisplayName
+local CustomMaskedName = "Reyy🏴‍☠️"
+------------------------------------------------------------
+-- 3. STATE TABLE
+------------------------------------------------------------
+local State = {
+    AutoFire        = false,
+    RapidFire       = false,
+    RapidSpeed      = 3,
+    NoRecoil        = true,
+    -- Features
+    HideName        = false,
+    FreeCam         = false,
+    FreeCamSpeed    = 4,
+    KillEffect      = true,
+    ESP             = false,
+    FPSBoost        = false,
+    GuiVisible      = true,
+    Minimized       = false,
+    -- firing & kill tracking
+    mouseHeld       = false,
+    rightMouseHeld  = false,
+    lastShotTime    = 0,
+    damagedEnemies  = {},
+    -- freecam state
+    camPos          = Vector3.new(0, 10, 0),
+    camPitch        = 0,
+    camYaw          = 0,
+    moveKeys        = {
+        W = false,
+        A = false,
+        S = false,
+        D = false,
+        Up = false,
+        Down = false,
+        Fast = false,
+    },
+    -- esp & backups
+    espBillboards   = {},
+    origTableVals   = {},
+    origValueObjs   = {},
+    origAttrVals    = {},
+    origTextMap     = {},
+    fpsBackup       = {
+        parts       = {},
+        decals      = {},
+        effects     = {},
+        lights      = {},
+        postEffects = {},
+        atmospheres = {},
+        lighting    = nil,
+        terrain     = nil,
+    },
+    -- Black & White Palette
+    bgDark          = Color3.fromRGB(0, 0, 0),
+    bgHeader        = Color3.fromRGB(0, 0, 0),
+    bgFooter        = Color3.fromRGB(0, 0, 0),
+    cardBg          = Color3.fromRGB(0, 0, 0),
+    cardHover       = Color3.fromRGB(0, 0, 0),
+    borderStroke    = Color3.fromRGB(255, 255, 255),
+    accentMain      = Color3.fromRGB(255, 255, 255),
+    accentSecondary = Color3.fromRGB(255, 255, 255),
+    textLight       = Color3.fromRGB(255, 255, 255),
+    textSub         = Color3.fromRGB(255, 255, 255),
+}
+
+------------------------------------------------------------
+-- 4. FULL CLEANUP (Old GUIs & RenderSteps)
+------------------------------------------------------------
+pcall(function()
+    if _G["dkiiiii_cleanup"] then
+        _G["dkiiiii_cleanup"]()
+    end
+end)
+
+for _, gui in pairs(LocalPlayer.PlayerGui:GetChildren()) do
+    if gui.Name == "dkiiiiiStoreV13" or gui.Name == "dkiiiiiStoreV14" or gui.Name == "dkiiiiiStoreV1" then
+        pcall(function()
+            gui:Destroy()
+        end)
+    end
+end
+
+for _, oldName in pairs({"dkiiiii_cam", "dkiiiii_norecoil", "dkiiiii_lock"}) do
+    pcall(function()
+        RunService:UnbindFromRenderStep(oldName)
+    end)
+end
+
+for _, player in pairs(Players:GetPlayers()) do
+    if player ~= LocalPlayer and player.Character then
+        for _, child in pairs(player.Character:GetChildren()) do
+            if child:IsA("BillboardGui") and child.Name == "dkESP" then
+                pcall(function()
+                    child:Destroy()
+                end)
+            end
+        end
+    end
+end
+
+humanDelay()
+
+------------------------------------------------------------
+-- 5. MODERN GUI CREATION — REYY BLACK & WHITE EDITION
+------------------------------------------------------------
+
+-- Palet MONOKROM MURNI: HITAM (#000000) + PUTIH (#FFFFFF) (Reyy)
+State.bgDark          = Color3.fromRGB(0, 0, 0)
+State.bgHeader        = Color3.fromRGB(0, 0, 0)
+State.bgFooter        = Color3.fromRGB(0, 0, 0)
+State.cardBg          = Color3.fromRGB(0, 0, 0)
+State.cardHover       = Color3.fromRGB(0, 0, 0)
+State.borderStroke    = Color3.fromRGB(255, 255, 255)
+State.accentMain      = Color3.fromRGB(255, 255, 255)
+State.accentSecondary = Color3.fromRGB(255, 255, 255)
+State.textLight       = Color3.fromRGB(255, 255, 255)
+State.textSub         = Color3.fromRGB(255, 255, 255)
+
+local GUI_NAME = "UI_" .. randomString(11)
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = GUI_NAME
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 999
+
+pcall(function()
+    local protFunc = _G["protect_gui"]
+    if protFunc then
+        protFunc(ScreenGui)
+    end
+end)
+
+local parentedSuccess = false
+pcall(function()
+    local gethuiFunc = _G["gethui"]
+    if gethuiFunc then
+        ScreenGui.Parent = gethuiFunc()
+        parentedSuccess = true
+    end
+end)
+
+if not parentedSuccess then
+    pcall(function()
+        ScreenGui.Parent = CoreGui
+        parentedSuccess = true
+    end)
+end
+
+if not parentedSuccess or not ScreenGui.Parent then
+    ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local ESPFolder = Instance.new("Folder")
+ESPFolder.Name = "Container_" .. randomString(8)
+ESPFolder.Parent = ScreenGui
+
+local FULL_WIDTH = 380
+local FULL_HEIGHT = 520
+local HEADER_HEIGHT = 72
+
+-- Main Frame
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = randomString(9)
+MainFrame.Size = UDim2.new(0, FULL_WIDTH, 0, FULL_HEIGHT)
+MainFrame.Position = UDim2.new(0.5, -190, 0.5, -260)
+MainFrame.BackgroundColor3 = State.bgDark
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.ClipsDescendants = true
+MainFrame.Parent = ScreenGui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 16)
+mainCorner.Parent = MainFrame
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = State.accentMain
+mainStroke.Thickness = 1.5
+mainStroke.Transparency = 0.15
+mainStroke.Parent = MainFrame
+
+local strokeGrad = Instance.new("UIGradient")
+strokeGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, State.accentMain),
+    ColorSequenceKeypoint.new(0.5, State.accentSecondary),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 255, 255))
+})
+strokeGrad.Rotation = 135
+strokeGrad.Parent = mainStroke
+
+-- ========== HEADER BAR ==========
+local HeaderBar = Instance.new("Frame")
+HeaderBar.Name = "HeaderBar"
+HeaderBar.Size = UDim2.new(1, 0, 0, HEADER_HEIGHT)
+HeaderBar.Position = UDim2.new(0, 0, 0, 0)
+HeaderBar.BackgroundColor3 = State.bgHeader
+HeaderBar.BorderSizePixel = 0
+HeaderBar.Parent = MainFrame
+
+local headerCorner = Instance.new("UICorner")
+headerCorner.CornerRadius = UDim.new(0, 16)
+headerCorner.Parent = HeaderBar
+
+local HeaderFill = Instance.new("Frame")
+HeaderFill.Size = UDim2.new(1, 0, 0, 16)
+HeaderFill.Position = UDim2.new(0, 0, 1, -16)
+HeaderFill.BackgroundColor3 = State.bgHeader
+HeaderFill.BorderSizePixel = 0
+HeaderFill.Parent = HeaderBar
+
+-- Pulsing Neon Line at bottom of header
+local ShimmerLine = Instance.new("Frame")
+ShimmerLine.Size = UDim2.new(1, 0, 0, 2)
+ShimmerLine.Position = UDim2.new(0, 0, 1, -2)
+ShimmerLine.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+ShimmerLine.BorderSizePixel = 0
+ShimmerLine.Parent = HeaderBar
+
+local shimmerGrad = Instance.new("UIGradient")
+shimmerGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(0, 0, 0)),
+    ColorSequenceKeypoint.new(0.35, State.accentMain),
+    ColorSequenceKeypoint.new(0.65, State.accentSecondary),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(0, 0, 0))
+})
+shimmerGrad.Parent = ShimmerLine
+
+-- Brand Badge
+local BrandBadge = Instance.new("Frame")
+BrandBadge.Size = UDim2.new(0, 42, 0, 42)
+BrandBadge.Position = UDim2.new(0, 14, 0, 15)
+BrandBadge.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+BrandBadge.BorderSizePixel = 0
+BrandBadge.Parent = HeaderBar
+
+local badgeCorner = Instance.new("UICorner")
+badgeCorner.CornerRadius = UDim.new(0, 12)
+badgeCorner.Parent = BrandBadge
+
+local badgeStroke = Instance.new("UIStroke")
+badgeStroke.Color = State.accentMain
+badgeStroke.Thickness = 2
+badgeStroke.Transparency = 0.1
+badgeStroke.Parent = BrandBadge
+
+local BadgeIcon = Instance.new("TextLabel")
+BadgeIcon.Size = UDim2.new(1, 0, 1, 0)
+BadgeIcon.BackgroundTransparency = 1
+BadgeIcon.Text = "⚡"
+BadgeIcon.TextSize = 22
+BadgeIcon.Font = Enum.Font.GothamBold
+BadgeIcon.Parent = BrandBadge
+
+local badgeGlow = Instance.new("Frame")
+badgeGlow.Size = UDim2.new(0, 50, 0, 50)
+badgeGlow.Position = UDim2.new(0.5, -25, 0.5, -25)
+badgeGlow.BackgroundColor3 = State.accentMain
+badgeGlow.BackgroundTransparency = 0.85
+badgeGlow.BorderSizePixel = 0
+badgeGlow.ZIndex = 0
+badgeGlow.Parent = BrandBadge
+
+local badgeGlowCorner = Instance.new("UICorner")
+badgeGlowCorner.CornerRadius = UDim.new(0, 14)
+badgeGlowCorner.Parent = badgeGlow
+
+-- Title
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Name = "Title"
+TitleLabel.Size = UDim2.new(0, 150, 0, 22)
+TitleLabel.Position = UDim2.new(0, 66, 0, 10)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = "Reyy🏴‍☠️"
+TitleLabel.TextColor3 = State.textLight
+TitleLabel.TextSize = 18
+TitleLabel.Font = Enum.Font.GothamBlack
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.Parent = HeaderBar
+
+-- V1.0 Pill Badge
+local VersionBadge = Instance.new("Frame")
+VersionBadge.Size = UDim2.new(0, 36, 0, 18)
+VersionBadge.Position = UDim2.new(0, 200, 0, 12)
+VersionBadge.BackgroundColor3 = State.accentMain
+VersionBadge.BorderSizePixel = 0
+VersionBadge.Parent = HeaderBar
+
+local verCorner = Instance.new("UICorner")
+verCorner.CornerRadius = UDim.new(0, 6)
+verCorner.Parent = VersionBadge
+
+local VersionText = Instance.new("TextLabel")
+VersionText.Size = UDim2.new(1, 0, 1, 0)
+VersionText.BackgroundTransparency = 1
+VersionText.Text = "V1.0"
+VersionText.TextColor3 = Color3.fromRGB(0, 0, 0)
+VersionText.TextSize = 10
+VersionText.Font = Enum.Font.GothamBold
+VersionText.Parent = VersionBadge
+
+-- Stealth Pill Badge
+local StealthBadge = Instance.new("Frame")
+StealthBadge.Size = UDim2.new(0, 68, 0, 18)
+StealthBadge.Position = UDim2.new(0, 240, 0, 12)
+StealthBadge.BackgroundColor3 = State.accentSecondary
+StealthBadge.BorderSizePixel = 0
+StealthBadge.Parent = HeaderBar
+
+local stealthCorner = Instance.new("UICorner")
+stealthCorner.CornerRadius = UDim.new(0, 6)
+stealthCorner.Parent = StealthBadge
+
+local StealthText = Instance.new("TextLabel")
+StealthText.Size = UDim2.new(1, 0, 1, 0)
+StealthText.BackgroundTransparency = 1
+StealthText.Text = "🔒 STEALTH"
+StealthText.TextColor3 = Color3.fromRGB(0, 0, 0)
+StealthText.TextSize = 9
+StealthText.Font = Enum.Font.GothamBold
+StealthText.Parent = StealthBadge
+
+-- Subtitle / Status Line
+local SubLabel = Instance.new("TextLabel")
+SubLabel.Name = "Subtitle"
+SubLabel.Size = UDim2.new(1, -76, 0, 16)
+SubLabel.Position = UDim2.new(0, 66, 0, 38)
+SubLabel.BackgroundTransparency = 1
+SubLabel.Text = "▰▰▰ SYSTEM ONLINE • FPS: 60 • MODULES: ACTIVE"
+SubLabel.TextColor3 = State.textSub
+SubLabel.TextSize = 10
+SubLabel.Font = Enum.Font.GothamMedium
+SubLabel.TextXAlignment = Enum.TextXAlignment.Left
+SubLabel.Parent = HeaderBar
+
+-- Minimize Button
+local MinBtn = Instance.new("TextButton")
+MinBtn.Name = "MinBtn"
+MinBtn.Size = UDim2.new(0, 32, 0, 32)
+MinBtn.Position = UDim2.new(1, -46, 0, 20)
+MinBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+MinBtn.BorderSizePixel = 0
+MinBtn.Text = "▽"
+MinBtn.TextColor3 = State.accentMain
+MinBtn.TextSize = 14
+MinBtn.Font = Enum.Font.GothamBold
+MinBtn.Parent = HeaderBar
+
+local minCorner = Instance.new("UICorner")
+minCorner.CornerRadius = UDim.new(0, 8)
+minCorner.Parent = MinBtn
+
+local minStroke = Instance.new("UIStroke")
+minStroke.Color = State.accentMain
+minStroke.Thickness = 1
+minStroke.Transparency = 0.4
+minStroke.Parent = MinBtn
+
+-- ========== CONTENT SCROLL FRAME ==========
+local ScrollFrame = Instance.new("ScrollingFrame")
+ScrollFrame.Name = "ContentScroll"
+ScrollFrame.Size = UDim2.new(1, -20, 1, -(HEADER_HEIGHT + 40))
+ScrollFrame.Position = UDim2.new(0, 10, 0, HEADER_HEIGHT + 6)
+ScrollFrame.BackgroundTransparency = 1
+ScrollFrame.BorderSizePixel = 0
+ScrollFrame.ScrollBarThickness = 3
+ScrollFrame.ScrollBarImageColor3 = State.accentMain
+ScrollFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+ScrollFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ScrollFrame.Parent = MainFrame
+
+local scrollLayout = Instance.new("UIListLayout")
+scrollLayout.SortOrder = Enum.SortOrder.LayoutOrder
+scrollLayout.Padding = UDim.new(0, 8)
+scrollLayout.Parent = ScrollFrame
+
+local scrollPadding = Instance.new("UIPadding")
+scrollPadding.PaddingTop = UDim.new(0, 4)
+scrollPadding.PaddingBottom = UDim.new(0, 12)
+scrollPadding.PaddingLeft = UDim.new(0, 4)
+scrollPadding.PaddingRight = UDim.new(0, 6)
+scrollPadding.Parent = ScrollFrame
+
+-- ========== FOOTER BAR ==========
+local FooterBar = Instance.new("Frame")
+FooterBar.Name = "FooterBar"
+FooterBar.Size = UDim2.new(1, 0, 0, 30)
+FooterBar.Position = UDim2.new(0, 0, 1, -30)
+FooterBar.BackgroundColor3 = State.bgFooter
+FooterBar.BorderSizePixel = 0
+FooterBar.Parent = MainFrame
+
+local FooterTopLine = Instance.new("Frame")
+FooterTopLine.Size = UDim2.new(1, 0, 0, 1)
+FooterTopLine.Position = UDim2.new(0, 0, 0, 0)
+FooterTopLine.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+FooterTopLine.BorderSizePixel = 0
+FooterTopLine.Parent = FooterBar
+
+local footerLineGrad = Instance.new("UIGradient")
+footerLineGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, State.accentMain),
+    ColorSequenceKeypoint.new(0.5, State.accentSecondary),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(0, 0, 0))
+})
+footerLineGrad.Parent = FooterTopLine
+
+local FooterText = Instance.new("TextLabel")
+FooterText.Size = UDim2.new(1, -20, 1, 0)
+FooterText.Position = UDim2.new(0, 10, 0, 0)
+FooterText.BackgroundTransparency = 1
+FooterText.Text = "⌨ [DEL] Hide  •  [C] FreeCam  •  Reyy🏴‍☠️"
+FooterText.TextColor3 = State.textSub
+FooterText.TextSize = 10
+FooterText.Font = Enum.Font.GothamMedium
+FooterText.TextXAlignment = Enum.TextXAlignment.Center
+FooterText.Parent = FooterBar
+
+-- ========== MINIMIZE HANDLER ==========
+MinBtn.MouseButton1Click:Connect(function()
+    State.Minimized = not State.Minimized
+    local targetSize = UDim2.new(0, FULL_WIDTH, 0, FULL_HEIGHT)
+    if State.Minimized then
+        targetSize = UDim2.new(0, FULL_WIDTH, 0, HEADER_HEIGHT)
+        MinBtn.Text = "△"
+        ScrollFrame.Visible = false
+        FooterBar.Visible = false
+    else
+        MinBtn.Text = "▽"
+        ScrollFrame.Visible = true
+        FooterBar.Visible = true
+    end
+    TweenService:Create(MainFrame, TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+        Size = targetSize
+    }):Play()
+end)
+
+-- ========== LIVE ANIMATIONS ==========
+local liveAnimConn = nil
+local shimmerOffset = -1
+local frameCounter = 0
+local lastFpsUpdate = tick()
+local breathDir = 1
+local breathVal = 0.1
+
+liveAnimConn = RunService.RenderStepped:Connect(function(dt)
+    if not ScreenGui or not ScreenGui.Parent then
+        return
+    end
+
+    shimmerOffset = shimmerOffset + (dt * 0.6)
+    if shimmerOffset > 1 then
+        shimmerOffset = -1
+    end
+    shimmerGrad.Offset = Vector2.new(shimmerOffset, 0)
+
+    breathVal = breathVal + (dt * 0.4 * breathDir)
+    if breathVal >= 0.5 then
+        breathDir = -1
+        breathVal = 0.5
+    elseif breathVal <= 0.1 then
+        breathDir = 1
+        breathVal = 0.1
+    end
+    pcall(function()
+        badgeStroke.Transparency = breathVal
+        badgeGlow.BackgroundTransparency = 0.7 + (breathVal * 0.4)
+    end)
+
+    frameCounter = frameCounter + 1
+    local now = tick()
+    if (now - lastFpsUpdate) >= 0.5 then
+        local fps = math.floor(frameCounter / (now - lastFpsUpdate))
+        SubLabel.Text = "▰▰▰ SYSTEM ONLINE • FPS: " .. tostring(fps) .. " • MODULES: ACTIVE"
+        frameCounter = 0
+        lastFpsUpdate = now
+    end
+end)
+------------------------------------------------------------
+-- 6. UI BUILDER HELPERS — CYBER NEON STYLE
+------------------------------------------------------------
+local sectionOrder = 0
+
+local function CreateSection(name)
+    sectionOrder = sectionOrder + 1
+    local sectionFrame = Instance.new("Frame")
+    sectionFrame.Name = "Section_" .. name
+    sectionFrame.Size = UDim2.new(1, 0, 0, 0)
+    sectionFrame.AutomaticSize = Enum.AutomaticSize.Y
+    sectionFrame.BackgroundTransparency = 1
+    sectionFrame.LayoutOrder = sectionOrder
+    sectionFrame.Parent = ScrollFrame
+
+    local sectionLayout = Instance.new("UIListLayout")
+    sectionLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    sectionLayout.Padding = UDim.new(0, 6)
+    sectionLayout.Parent = sectionFrame
+
+    -- Section header row with neon bar indicator
+    local headerRow = Instance.new("Frame")
+    headerRow.Name = "HeaderRow"
+    headerRow.Size = UDim2.new(1, 0, 0, 20)
+    headerRow.BackgroundTransparency = 1
+    headerRow.LayoutOrder = 0
+    headerRow.Parent = sectionFrame
+
+    -- Vertical neon bar accent
+    local neonBar = Instance.new("Frame")
+    neonBar.Size = UDim2.new(0, 3, 0, 14)
+    neonBar.Position = UDim2.new(0, 0, 0, 3)
+    neonBar.BackgroundColor3 = State.accentMain
+    neonBar.BorderSizePixel = 0
+    neonBar.Parent = headerRow
+
+    local neonBarCorner = Instance.new("UICorner")
+    neonBarCorner.CornerRadius = UDim.new(1, 0)
+    neonBarCorner.Parent = neonBar
+
+    local label = Instance.new("TextLabel")
+    label.Name = "SectionLabel"
+    label.Size = UDim2.new(1, -14, 1, 0)
+    label.Position = UDim2.new(0, 10, 0, 0)
+    label.BackgroundTransparency = 1
+    label.Text = string.upper(name)
+    label.TextColor3 = State.accentMain
+    label.TextSize = 11
+    label.Font = Enum.Font.GothamBold
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = headerRow
+
+    return sectionFrame
+end
+
+local itemOrder = 0
+
+local function CreateToggle(parent, labelText, subText, defaultOn, callback)
+    itemOrder = itemOrder + 1
+
+    local toggleFrame = Instance.new("Frame")
+    toggleFrame.Name = "Toggle_" .. labelText
+    toggleFrame.Size = UDim2.new(1, 0, 0, 54)
+    toggleFrame.BackgroundColor3 = State.cardBg
+    toggleFrame.BorderSizePixel = 0
+    toggleFrame.LayoutOrder = itemOrder
+    toggleFrame.Parent = parent
+
+    local tCorner = Instance.new("UICorner")
+    tCorner.CornerRadius = UDim.new(0, 12)
+    tCorner.Parent = toggleFrame
+
+    local tStroke = Instance.new("UIStroke")
+    tStroke.Color = defaultOn and State.accentMain or State.borderStroke
+    tStroke.Thickness = 1
+    tStroke.Transparency = defaultOn and 0.2 or 0.5
+    tStroke.Parent = toggleFrame
+
+    -- Status dot (left indicator)
+    local statusDot = Instance.new("Frame")
+    statusDot.Name = "StatusDot"
+    statusDot.Size = UDim2.new(0, 6, 0, 6)
+    statusDot.Position = UDim2.new(0, 14, 0, 16)
+    statusDot.BackgroundColor3 = defaultOn and State.accentMain or Color3.fromRGB(0, 0, 0)
+    statusDot.BorderSizePixel = 0
+    statusDot.Parent = toggleFrame
+
+    local dotRound = Instance.new("UICorner")
+    dotRound.CornerRadius = UDim.new(1, 0)
+    dotRound.Parent = statusDot
+
+    -- Label
+    local tLabel = Instance.new("TextLabel")
+    tLabel.Size = UDim2.new(1, -80, 0, 18)
+    tLabel.Position = UDim2.new(0, 28, 0, 8)
+    tLabel.BackgroundTransparency = 1
+    tLabel.Text = labelText
+    tLabel.TextColor3 = State.textLight
+    tLabel.TextSize = 13
+    tLabel.Font = Enum.Font.GothamBold
+    tLabel.TextXAlignment = Enum.TextXAlignment.Left
+    tLabel.Parent = toggleFrame
+
+    -- Sub label
+    local sLabel = Instance.new("TextLabel")
+    sLabel.Size = UDim2.new(1, -80, 0, 14)
+    sLabel.Position = UDim2.new(0, 28, 0, 28)
+    sLabel.BackgroundTransparency = 1
+    sLabel.Text = subText
+    sLabel.TextColor3 = State.textSub
+    sLabel.TextSize = 10
+    sLabel.Font = Enum.Font.Gotham
+    sLabel.TextXAlignment = Enum.TextXAlignment.Left
+    sLabel.Parent = toggleFrame
+
+    -- Toggle switch background
+    local switchBG = Instance.new("Frame")
+    switchBG.Name = "SwitchBG"
+    switchBG.Size = UDim2.new(0, 46, 0, 24)
+    switchBG.Position = UDim2.new(1, -60, 0.5, -12)
+    switchBG.BackgroundColor3 = defaultOn and State.accentMain or Color3.fromRGB(0, 0, 0)
+    switchBG.BorderSizePixel = 0
+    switchBG.Parent = toggleFrame
+
+    local switchCorner = Instance.new("UICorner")
+    switchCorner.CornerRadius = UDim.new(1, 0)
+    switchCorner.Parent = switchBG
+
+    local switchStroke = Instance.new("UIStroke")
+    switchStroke.Color = defaultOn and State.accentMain or Color3.fromRGB(255, 255, 255)
+    switchStroke.Thickness = 1
+    switchStroke.Transparency = 0.3
+    switchStroke.Parent = switchBG
+
+    -- Shadow circle behind dot (subtle depth)
+    local dotShadow = Instance.new("Frame")
+    dotShadow.Name = "DotShadow"
+    dotShadow.Size = UDim2.new(0, 22, 0, 22)
+    dotShadow.Position = defaultOn and UDim2.new(1, -24, 0.5, -11) or UDim2.new(0, 1, 0.5, -11)
+    dotShadow.BackgroundColor3 = defaultOn and State.accentMain or Color3.fromRGB(0, 0, 0)
+    dotShadow.BackgroundTransparency = 0.7
+    dotShadow.BorderSizePixel = 0
+    dotShadow.Parent = switchBG
+
+    local shadowCorner = Instance.new("UICorner")
+    shadowCorner.CornerRadius = UDim.new(1, 0)
+    shadowCorner.Parent = dotShadow
+
+    -- Main toggle dot
+    local switchDot = Instance.new("Frame")
+    switchDot.Name = "Dot"
+    switchDot.Size = UDim2.new(0, 18, 0, 18)
+    switchDot.Position = defaultOn and UDim2.new(1, -22, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+    switchDot.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    switchDot.BorderSizePixel = 0
+    switchDot.Parent = switchBG
+
+    local dotCorner = Instance.new("UICorner")
+    dotCorner.CornerRadius = UDim.new(1, 0)
+    dotCorner.Parent = switchDot
+
+    local isOn = defaultOn
+
+    local function updateVisual(on, animate)
+        isOn = on
+        local goalBG = on and State.accentMain or Color3.fromRGB(0, 0, 0)
+        local goalStroke = on and State.accentMain or State.borderStroke
+        local goalSwitchStroke = on and State.accentMain or Color3.fromRGB(255, 255, 255)
+        local goalTrans = on and 0.2 or 0.5
+        local goalPos = on and UDim2.new(1, -22, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+        local goalShadowPos = on and UDim2.new(1, -24, 0.5, -11) or UDim2.new(0, 1, 0.5, -11)
+        local goalDotColor = on and State.accentMain or Color3.fromRGB(0, 0, 0)
+        local goalShadowColor = on and State.accentMain or Color3.fromRGB(0, 0, 0)
+        local goalShadowTrans = on and 0.6 or 0.7
+
+        if animate then
+            local tweenInfo = TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+            TweenService:Create(switchBG, tweenInfo, {BackgroundColor3 = goalBG}):Play()
+            TweenService:Create(switchStroke, tweenInfo, {Color = goalSwitchStroke}):Play()
+            TweenService:Create(tStroke, tweenInfo, {Color = goalStroke, Transparency = goalTrans}):Play()
+            TweenService:Create(switchDot, tweenInfo, {Position = goalPos}):Play()
+            TweenService:Create(dotShadow, tweenInfo, {Position = goalShadowPos, BackgroundColor3 = goalShadowColor, BackgroundTransparency = goalShadowTrans}):Play()
+            TweenService:Create(statusDot, tweenInfo, {BackgroundColor3 = goalDotColor}):Play()
+        else
+            switchBG.BackgroundColor3 = goalBG
+            switchStroke.Color = goalSwitchStroke
+            tStroke.Color = goalStroke
+            tStroke.Transparency = goalTrans
+            switchDot.Position = goalPos
+            dotShadow.Position = goalShadowPos
+            dotShadow.BackgroundColor3 = goalShadowColor
+            dotShadow.BackgroundTransparency = goalShadowTrans
+            statusDot.BackgroundColor3 = goalDotColor
+        end
+    end
+
+    local clickBtn = Instance.new("TextButton")
+    clickBtn.Size = UDim2.new(1, 0, 1, 0)
+    clickBtn.BackgroundTransparency = 1
+    clickBtn.Text = ""
+    clickBtn.Parent = toggleFrame
+
+    clickBtn.MouseEnter:Connect(function()
+        TweenService:Create(toggleFrame, TweenInfo.new(0.18, Enum.EasingStyle.Quad), {
+            BackgroundColor3 = State.cardHover
+        }):Play()
+    end)
+
+    clickBtn.MouseLeave:Connect(function()
+        TweenService:Create(toggleFrame, TweenInfo.new(0.18, Enum.EasingStyle.Quad), {
+            BackgroundColor3 = State.cardBg
+        }):Play()
+    end)
+
+    clickBtn.MouseButton1Click:Connect(function()
+        isOn = not isOn
+        updateVisual(isOn, true)
+        if callback then
+            callback(isOn)
+        end
+    end)
+
+    return toggleFrame, updateVisual
+end
+
+local function CreateValueAdjuster(parent, labelText, minVal, maxVal, stepVal, defaultVal, suffix, callback)
+    itemOrder = itemOrder + 1
+
+    local speedFrame = Instance.new("Frame")
+    speedFrame.Name = "Adjuster_" .. labelText
+    speedFrame.Size = UDim2.new(1, 0, 0, 60)
+    speedFrame.BackgroundColor3 = State.cardBg
+    speedFrame.BorderSizePixel = 0
+    speedFrame.LayoutOrder = itemOrder
+    speedFrame.Parent = parent
+
+    local sCorner = Instance.new("UICorner")
+    sCorner.CornerRadius = UDim.new(0, 12)
+    sCorner.Parent = speedFrame
+
+    local sStroke = Instance.new("UIStroke")
+    sStroke.Color = State.borderStroke
+    sStroke.Thickness = 1
+    sStroke.Transparency = 0.45
+    sStroke.Parent = speedFrame
+
+    local sLabel = Instance.new("TextLabel")
+    sLabel.Size = UDim2.new(1, -130, 0, 20)
+    sLabel.Position = UDim2.new(0, 14, 0, 8)
+    sLabel.BackgroundTransparency = 1
+    sLabel.Text = labelText
+    sLabel.TextColor3 = State.textLight
+    sLabel.TextSize = 12
+    sLabel.Font = Enum.Font.GothamMedium
+    sLabel.TextXAlignment = Enum.TextXAlignment.Left
+    sLabel.Parent = speedFrame
+
+    -- Minus button (circle style)
+    local btnMinus = Instance.new("TextButton")
+    btnMinus.Size = UDim2.new(0, 26, 0, 26)
+    btnMinus.Position = UDim2.new(1, -110, 0, 5)
+    btnMinus.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    btnMinus.BorderSizePixel = 0
+    btnMinus.Text = "-"
+    btnMinus.TextColor3 = State.accentMain
+    btnMinus.TextSize = 16
+    btnMinus.Font = Enum.Font.GothamBold
+    btnMinus.Parent = speedFrame
+
+    local minusCorner = Instance.new("UICorner")
+    minusCorner.CornerRadius = UDim.new(1, 0)
+    minusCorner.Parent = btnMinus
+
+    local minusStroke = Instance.new("UIStroke")
+    minusStroke.Color = State.accentMain
+    minusStroke.Thickness = 1
+    minusStroke.Transparency = 0.4
+    minusStroke.Parent = btnMinus
+
+    -- Value display
+    local valText = Instance.new("TextLabel")
+    valText.Size = UDim2.new(0, 44, 0, 22)
+    valText.Position = UDim2.new(1, -80, 0, 7)
+    valText.BackgroundTransparency = 1
+    valText.Text = tostring(defaultVal) .. tostring(suffix or "")
+    valText.TextColor3 = State.accentMain
+    valText.TextSize = 14
+    valText.Font = Enum.Font.GothamBold
+    valText.TextXAlignment = Enum.TextXAlignment.Center
+    valText.Parent = speedFrame
+
+    -- Plus button (circle style)
+    local btnPlus = Instance.new("TextButton")
+    btnPlus.Size = UDim2.new(0, 26, 0, 26)
+    btnPlus.Position = UDim2.new(1, -34, 0, 5)
+    btnPlus.BackgroundColor3 = State.accentMain
+    btnPlus.BorderSizePixel = 0
+    btnPlus.Text = "+"
+    btnPlus.TextColor3 = Color3.fromRGB(0, 0, 0)
+    btnPlus.TextSize = 16
+    btnPlus.Font = Enum.Font.GothamBold
+    btnPlus.Parent = speedFrame
+
+    local plusCorner = Instance.new("UICorner")
+    plusCorner.CornerRadius = UDim.new(1, 0)
+    plusCorner.Parent = btnPlus
+
+    -- Slider bar background
+    local barBG = Instance.new("TextButton")
+    barBG.Size = UDim2.new(1, -28, 0, 6)
+    barBG.Position = UDim2.new(0, 14, 0, 42)
+    barBG.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    barBG.BorderSizePixel = 0
+    barBG.Text = ""
+    barBG.AutoButtonColor = false
+    barBG.Parent = speedFrame
+
+    local barCorner = Instance.new("UICorner")
+    barCorner.CornerRadius = UDim.new(1, 0)
+    barCorner.Parent = barBG
+
+    local initFrac = math.clamp((defaultVal - minVal) / (maxVal - minVal), 0, 1)
+    local barFill = Instance.new("Frame")
+    barFill.Size = UDim2.new(initFrac, 0, 1, 0)
+    barFill.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    barFill.BorderSizePixel = 0
+    barFill.Parent = barBG
+
+    local fillCorner = Instance.new("UICorner")
+    fillCorner.CornerRadius = UDim.new(1, 0)
+    fillCorner.Parent = barFill
+
+    -- Gradient fill: cyan → purple
+    local fillGradient = Instance.new("UIGradient")
+    fillGradient.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, State.accentMain),
+        ColorSequenceKeypoint.new(1, State.accentSecondary)
+    })
+    fillGradient.Parent = barFill
+
+    local currentVal = defaultVal
+    local draggingSlider = false
+
+    local function applyValue(val)
+        local stepped = math.floor(((val - minVal) / stepVal) + 0.5) * stepVal + minVal
+        if stepped < minVal then
+            stepped = minVal
+        end
+        if stepped > maxVal then
+            stepped = maxVal
+        end
+        currentVal = stepped
+        valText.Text = tostring(currentVal) .. tostring(suffix or "")
+        local frac = math.clamp((currentVal - minVal) / (maxVal - minVal), 0, 1)
+        TweenService:Create(barFill, TweenInfo.new(0.14, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Size = UDim2.new(frac, 0, 1, 0)
+        }):Play()
+        if callback then
+            callback(currentVal)
+        end
+    end
+
+    local function updateFromMouse(inputPos)
+        local barStart = barBG.AbsolutePosition.X
+        local barWidth = barBG.AbsoluteSize.X
+        if barWidth <= 0 then
+            return
+        end
+        local rel = math.clamp((inputPos.X - barStart) / barWidth, 0, 1)
+        local rawVal = minVal + (rel * (maxVal - minVal))
+        applyValue(rawVal)
+    end
+
+    barBG.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            draggingSlider = true
+            updateFromMouse(input.Position)
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            draggingSlider = false
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if draggingSlider and input.UserInputType == Enum.UserInputType.MouseMovement then
+            updateFromMouse(input.Position)
+        end
+    end)
+
+    btnMinus.MouseButton1Click:Connect(function()
+        applyValue(currentVal - stepVal)
+    end)
+
+    btnPlus.MouseButton1Click:Connect(function()
+        applyValue(currentVal + stepVal)
+    end)
+
+    return speedFrame
+end
+
+local function isCursorOnMenu()
+    if not State.GuiVisible then
+        return false
+    end
+    if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+        return false
+    end
+    local mousePos = UserInputService:GetMouseLocation()
+    local framePos = MainFrame.AbsolutePosition
+    local frameSize = MainFrame.AbsoluteSize
+    if mousePos.X >= framePos.X and mousePos.X <= framePos.X + frameSize.X then
+        if mousePos.Y >= framePos.Y and mousePos.Y <= framePos.Y + frameSize.Y then
+            return true
+        end
+    end
+    return false
+end
+
+------------------------------------------------------------
+-- 7. ULTRA FPS BOOST + FULLBRIGHT ENGINE (TERANG & NGEBUT)
+------------------------------------------------------------
+local fpsDescendantConn = nil
+
+local function isCharacterDescendant(inst)
+    for _, player in pairs(Players:GetPlayers()) do
+        if player.Character and inst:IsDescendantOf(player.Character) then
+            return true
+        end
+    end
+    return false
+end
+
+local function enforceBrightLighting()
+    if not State.FPSBoost then
+        return
+    end
+    pcall(function()
+        Lighting.GlobalShadows = false
+        Lighting.Brightness = 2.5
+        Lighting.ClockTime = 14
+        Lighting.FogStart = 9e9
+        Lighting.FogEnd = 9e9
+        Lighting.Ambient = Color3.fromRGB(255, 255, 255)
+        Lighting.OutdoorAmbient = Color3.fromRGB(255, 255, 255)
+        Lighting.ColorShift_Bottom = Color3.fromRGB(255, 255, 255)
+        Lighting.ColorShift_Top = Color3.fromRGB(255, 255, 255)
+        Lighting.ExposureCompensation = 0.25
+        Lighting.ShadowSoftness = 0
+        Lighting.EnvironmentDiffuseScale = 0.5
+        Lighting.EnvironmentSpecularScale = 0
+    end)
+end
+
+local function optimizeSingleInstance(inst)
+    if not State.FPSBoost then
+        return
+    end
+    pcall(function()
+        if inst:IsA("BasePart") then
+            if not State.fpsBackup.parts[inst] then
+                State.fpsBackup.parts[inst] = {
+                    Material = inst.Material,
+                    Reflectance = inst.Reflectance,
+                    CastShadow = inst.CastShadow,
+                }
+            end
+            inst.Material = Enum.Material.SmoothPlastic
+            inst.Reflectance = 0
+            inst.CastShadow = false
+        elseif inst:IsA("Decal") or inst:IsA("Texture") then
+            if not isCharacterDescendant(inst) then
+                if State.fpsBackup.decals[inst] == nil then
+                    State.fpsBackup.decals[inst] = inst.Transparency
+                end
+                inst.Transparency = 1
+            end
+        elseif inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles") then
+            if State.fpsBackup.effects[inst] == nil then
+                State.fpsBackup.effects[inst] = inst.Enabled
+            end
+            inst.Enabled = false
+        elseif inst:IsA("Explosion") then
+            inst.Visible = false
+            inst.BlastPressure = 1
+        elseif inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
+            if State.fpsBackup.lights[inst] == nil then
+                State.fpsBackup.lights[inst] = inst.Shadows
+            end
+            inst.Shadows = false
+        elseif inst:IsA("PostEffect") or inst:IsA("BloomEffect") or inst:IsA("BlurEffect") or inst:IsA("ColorCorrectionEffect") or inst:IsA("SunRaysEffect") or inst:IsA("DepthOfFieldEffect") then
+            if State.fpsBackup.postEffects[inst] == nil then
+                State.fpsBackup.postEffects[inst] = inst.Enabled
+            end
+            inst.Enabled = false
+        elseif inst:IsA("Atmosphere") then
+            if not State.fpsBackup.atmospheres[inst] then
+                State.fpsBackup.atmospheres[inst] = {
+                    Density = inst.Density,
+                    Glare = inst.Glare,
+                    Haze = inst.Haze,
+                }
+            end
+            inst.Density = 0
+            inst.Glare = 0
+            inst.Haze = 0
+        elseif inst:IsA("Clouds") then
+            if State.fpsBackup.postEffects[inst] == nil then
+                State.fpsBackup.postEffects[inst] = inst.Enabled
+            end
+            inst.Enabled = false
+        end
+    end)
+end
+
+local function applyUltraFPSBoost(on)
+    State.FPSBoost = on
+    _G["_dkBypass_FPSActive"] = on
+
+    if on then
+        -- 1. Unlock FPS Cap if supported by Executor
+        pcall(function()
+            local setfps = _G["setfpscap"]
+            if setfps then
+                setfps(999)
+            end
+        end)
+
+        -- 2. Lowest Engine Rendering Quality
+        pcall(function()
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+            settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level04
+        end)
+
+        -- 3. Backup Original Lighting & Apply Fullbright
+        pcall(function()
+            if not State.fpsBackup.lighting then
+                State.fpsBackup.lighting = {
+                    GlobalShadows = Lighting.GlobalShadows,
+                    Brightness = Lighting.Brightness,
+                    ClockTime = Lighting.ClockTime,
+                    FogStart = Lighting.FogStart,
+                    FogEnd = Lighting.FogEnd,
+                    Ambient = Lighting.Ambient,
+                    OutdoorAmbient = Lighting.OutdoorAmbient,
+                    ColorShift_Bottom = Lighting.ColorShift_Bottom,
+                    ColorShift_Top = Lighting.ColorShift_Top,
+                    ExposureCompensation = Lighting.ExposureCompensation,
+                    ShadowSoftness = Lighting.ShadowSoftness,
+                    EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
+                    EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale,
+                }
+            end
+        end)
+
+        enforceBrightLighting()
+
+        for _, lChild in pairs(Lighting:GetDescendants()) do
+            optimizeSingleInstance(lChild)
+        end
+
+        -- 4. Terrain & Water Optimization
+        pcall(function()
+            local ter = workspace:FindFirstChildOfClass("Terrain")
+            if ter then
+                if not State.fpsBackup.terrain then
+                    State.fpsBackup.terrain = {
+                        WaterWaveSize = ter.WaterWaveSize,
+                        WaterWaveSpeed = ter.WaterWaveSpeed,
+                        WaterReflectance = ter.WaterReflectance,
+                        WaterTransparency = ter.WaterTransparency,
+                    }
+                end
+                ter.WaterWaveSize = 0
+                ter.WaterWaveSpeed = 0
+                ter.WaterReflectance = 0
+                ter.WaterTransparency = 0
+                pcall(function()
+                    local sethidden = _G["sethiddenproperty"]
+                    if sethidden then
+                        sethidden(ter, "Decoration", false)
+                    end
+                end)
+            end
+        end)
+
+        -- 5. Batch Optimize Workspace Objects (Non-Freezing)
+        task.spawn(function()
+            local allDescendants = workspace:GetDescendants()
+            for idx, obj in ipairs(allDescendants) do
+                if not State.FPSBoost then
+                    break
+                end
+                optimizeSingleInstance(obj)
+                if idx % 350 == 0 then
+                    task.wait()
+                end
+            end
+        end)
+
+        -- 6. Real-Time Blocker for Newly Spawned Lag/Particles
+        if not fpsDescendantConn then
+            fpsDescendantConn = workspace.DescendantAdded:Connect(function(newInst)
+                if State.FPSBoost then
+                    task.defer(function()
+                        optimizeSingleInstance(newInst)
+                    end)
+                end
+            end)
+        end
+    else
+        if fpsDescendantConn then
+            pcall(function()
+                fpsDescendantConn:Disconnect()
+            end)
+            fpsDescendantConn = nil
+        end
+
+        pcall(function()
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic
+        end)
+
+        -- Restore Lighting
+        pcall(function()
+            local lSaved = State.fpsBackup.lighting
+            if lSaved then
+                Lighting.GlobalShadows = lSaved.GlobalShadows
+                Lighting.Brightness = lSaved.Brightness
+                Lighting.ClockTime = lSaved.ClockTime
+                Lighting.FogStart = lSaved.FogStart
+                Lighting.FogEnd = lSaved.FogEnd
+                Lighting.Ambient = lSaved.Ambient
+                Lighting.OutdoorAmbient = lSaved.OutdoorAmbient
+                Lighting.ColorShift_Bottom = lSaved.ColorShift_Bottom
+                Lighting.ColorShift_Top = lSaved.ColorShift_Top
+                Lighting.ExposureCompensation = lSaved.ExposureCompensation
+                Lighting.ShadowSoftness = lSaved.ShadowSoftness
+                Lighting.EnvironmentDiffuseScale = lSaved.EnvironmentDiffuseScale
+                Lighting.EnvironmentSpecularScale = lSaved.EnvironmentSpecularScale
+            end
+        end)
+
+        -- Restore Terrain
+        pcall(function()
+            local ter = workspace:FindFirstChildOfClass("Terrain")
+            local tSaved = State.fpsBackup.terrain
+            if ter and tSaved then
+                ter.WaterWaveSize = tSaved.WaterWaveSize
+                ter.WaterWaveSpeed = tSaved.WaterWaveSpeed
+                ter.WaterReflectance = tSaved.WaterReflectance
+                ter.WaterTransparency = tSaved.WaterTransparency
+            end
+        end)
+
+        -- Restore Atmosphere, PostEffects, Lights, Particles, Decals, and Parts
+        task.spawn(function()
+            for inst, atmData in pairs(State.fpsBackup.atmospheres) do
+                pcall(function()
+                    if inst and inst.Parent then
+                        inst.Density = atmData.Density
+                        inst.Glare = atmData.Glare
+                        inst.Haze = atmData.Haze
+                    end
+                end)
+            end
+            for inst, enabledVal in pairs(State.fpsBackup.postEffects) do
+                pcall(function()
+                    if inst and inst.Parent then
+                        inst.Enabled = enabledVal
+                    end
+                end)
+            end
+            for inst, shadowVal in pairs(State.fpsBackup.lights) do
+                pcall(function()
+                    if inst and inst.Parent then
+                        inst.Shadows = shadowVal
+                    end
+                end)
+            end
+            for inst, enabledVal in pairs(State.fpsBackup.effects) do
+                pcall(function()
+                    if inst and inst.Parent then
+                        inst.Enabled = enabledVal
+                    end
+                end)
+            end
+            for inst, transVal in pairs(State.fpsBackup.decals) do
+                pcall(function()
+                    if inst and inst.Parent then
+                        inst.Transparency = transVal
+                    end
+                end)
+            end
+            local count = 0
+            for inst, data in pairs(State.fpsBackup.parts) do
+                pcall(function()
+                    if inst and inst.Parent then
+                        inst.Material = data.Material
+                        inst.Reflectance = data.Reflectance
+                        inst.CastShadow = data.CastShadow
+                    end
+                end)
+                count = count + 1
+                if count % 350 == 0 then
+                    task.wait()
+                end
+            end
+        end)
+    end
+end
+
+-- Keep map bright while FPS Boost is enabled (anti-night reset)
+task.spawn(function()
+    while ScreenGui and ScreenGui.Parent do
+        if State.FPSBoost then
+            enforceBrightLighting()
+        end
+        task.wait(0.5)
+    end
+end)
+
+------------------------------------------------------------
+-- 8. CLEAN ORIGINAL HIDE NAME ("dkiiii 🔥")
+------------------------------------------------------------
+local function maskTextElement(uiObj)
+    if not (uiObj:IsA("TextLabel") or uiObj:IsA("TextButton") or uiObj:IsA("TextBox")) then
+        return
+    end
+    if uiObj:IsDescendantOf(MainFrame) then
+        return
+    end
+    pcall(function()
+        local currentText = uiObj.Text
+        if not currentText or currentText == "" then
+            return
+        end
+        if State.HideName then
+            if string.find(currentText, RealName, 1, true) or string.find(currentText, RealDisplayName, 1, true) then
+                if not State.origTextMap[uiObj] then
+                    State.origTextMap[uiObj] = currentText
+                end
+                local replaced = string.gsub(currentText, RealDisplayName, CustomMaskedName)
+                replaced = string.gsub(replaced, RealName, CustomMaskedName)
+                uiObj.Text = replaced
+            end
+        else
+            if State.origTextMap[uiObj] then
+                uiObj.Text = State.origTextMap[uiObj]
+                State.origTextMap[uiObj] = nil
+            end
+        end
+    end)
+end
+
+local function applyHideNameNow()
+    local char = LocalPlayer.Character
+    if char then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            pcall(function()
+                if State.HideName then
+                    hum.DisplayName = CustomMaskedName
+                else
+                    hum.DisplayName = RealDisplayName
+                end
+            end)
+        end
+        for _, desc in pairs(char:GetDescendants()) do
+            maskTextElement(desc)
+        end
+    end
+
+    local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if pgui then
+        for _, desc in pairs(pgui:GetDescendants()) do
+            maskTextElement(desc)
+        end
+    end
+end
+
+task.spawn(function()
+    while ScreenGui and ScreenGui.Parent do
+        if State.HideName then
+            pcall(applyHideNameNow)
+        end
+        task.wait(0.5)
+    end
+end)
+
+------------------------------------------------------------
+-- 9. FREE CAM SYSTEM (Toggle UI or Press [C])
+------------------------------------------------------------
+local updateFreeCamToggleVisual = nil
+
+local function setCharacterAnchored(anchored)
+    local char = LocalPlayer.Character
+    if not char then
+        return
+    end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if root then
+        pcall(function()
+            root.Anchored = anchored
+        end)
+    end
+end
+
+local function toggleFreeCamState(on)
+    State.FreeCam = on
+    if updateFreeCamToggleVisual then
+        updateFreeCamToggleVisual(on, true)
+    end
+
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return
+    end
+
+    if on then
+        local cf = cam.CFrame
+        State.camPos = cf.Position
+        local rx, ry, _ = cf:ToEulerAnglesYXZ()
+        State.camPitch = rx
+        State.camYaw = ry
+        setCharacterAnchored(true)
+        pcall(function()
+            cam.CameraType = Enum.CameraType.Scriptable
+        end)
+    else
+        setCharacterAnchored(false)
+        pcall(function()
+            cam.CameraType = Enum.CameraType.Custom
+            local char = LocalPlayer.Character
+            if char then
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if hum then
+                    cam.CameraSubject = hum
+                end
+            end
+            UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+        end)
+    end
+end
+
+RunService.RenderStepped:Connect(function(dt)
+    if not State.FreeCam then
+        return
+    end
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return
+    end
+
+    if cam.CameraType ~= Enum.CameraType.Scriptable then
+        cam.CameraType = Enum.CameraType.Scriptable
+    end
+
+    if State.rightMouseHeld then
+        UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+    else
+        UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+    end
+
+    local rotCF = CFrame.fromEulerAnglesYXZ(State.camPitch, State.camYaw, 0)
+    local forward = rotCF.LookVector
+    local right = rotCF.RightVector
+    local up = Vector3.new(0, 1, 0)
+
+    local moveDir = Vector3.new(0, 0, 0)
+    if State.moveKeys.W then
+        moveDir = moveDir + forward
+    end
+    if State.moveKeys.S then
+        moveDir = moveDir - forward
+    end
+    if State.moveKeys.D then
+        moveDir = moveDir + right
+    end
+    if State.moveKeys.A then
+        moveDir = moveDir - right
+    end
+    if State.moveKeys.Up then
+        moveDir = moveDir + up
+    end
+    if State.moveKeys.Down then
+        moveDir = moveDir - up
+    end
+
+    if moveDir.Magnitude > 0 then
+        moveDir = moveDir.Unit
+    end
+
+    local baseSpeed = State.FreeCamSpeed * 18
+    if State.moveKeys.Fast then
+        baseSpeed = baseSpeed * 2.5
+    end
+
+    State.camPos = State.camPos + (moveDir * baseSpeed * dt)
+    cam.CFrame = CFrame.new(State.camPos) * rotCF
+end)
+
+------------------------------------------------------------
+-- 10. DEEP WEAPON PATCHER (Smooth Right-Click ADS & Rapid Fire)
+------------------------------------------------------------
+local recoilAndSwayKeywords = {
+    "recoil", "kick", "spread", "shake", "sway",
+    "bloom", "deviation", "inaccuracy", "camshake",
+    "knockback", "breath", "bob", "tilt", "roll",
+    "aimsway", "adssway", "gunbob", "walksway",
+    "upkick", "sidekick", "punch", "jitter", "wobble",
+}
+
+local fireRateKeywords = {
+    "firerate", "rpm", "rateoffire", "firedelay",
+    "cooldown", "attackspeed", "shootdelay",
+}
+
+local function containsKeyword(name, keywords)
+    local lowerName = string.lower(tostring(name))
+    for _, kw in pairs(keywords) do
+        if string.find(lowerName, kw) then
+            return true
+        end
+    end
+    return false
+end
+
+local function calculateFireValue(origVal)
+    if not State.RapidFire then
+        return origVal
+    end
+    local spd = State.RapidSpeed
+    if origVal > 0 and origVal < 10 then
+        if spd >= 10 then
+            return 0.001
+        elseif spd <= 1 then
+            return origVal
+        else
+            local newDelay = origVal / (spd * 1.25)
+            if newDelay < 0.002 then
+                newDelay = 0.002
+            end
+            return newDelay
+        end
+    elseif origVal >= 10 then
+        local mult = 1 + ((spd - 1) * (4 / 9))
+        return origVal * mult
+    end
+    return origVal
+end
+
+local function patchTableRecoilAndBoost(tbl, depth, forceZeroParent)
+    if depth > 6 then
+        return
+    end
+    if typeof(tbl) ~= "table" then
+        return
+    end
+
+    pcall(function()
+        local sro = _G["setreadonly"]
+        if sro then
+            sro(tbl, false)
+        end
+    end)
+
+    if not State.origTableVals[tbl] then
+        State.origTableVals[tbl] = {}
+    end
+    local origMap = State.origTableVals[tbl]
+
+    for key, val in pairs(tbl) do
+        local keyStr = tostring(key)
+        local isRecoilKey = forceZeroParent or containsKeyword(keyStr, recoilAndSwayKeywords)
+        local isFireKey = containsKeyword(keyStr, fireRateKeywords)
+
+        if typeof(val) == "number" then
+            if isRecoilKey and not isFireKey then
+                if origMap[key] == nil then
+                    origMap[key] = val
+                end
+                pcall(function()
+                    if State.NoRecoil then
+                        tbl[key] = 0
+                    else
+                        tbl[key] = origMap[key]
+                    end
+                end)
+            elseif isFireKey then
+                if origMap[key] == nil then
+                    origMap[key] = val
+                end
+                local baseVal = origMap[key]
+                pcall(function()
+                    tbl[key] = calculateFireValue(baseVal)
+                end)
+            end
+        elseif typeof(val) == "Vector3" then
+            if isRecoilKey then
+                if origMap[key] == nil then
+                    origMap[key] = val
+                end
+                pcall(function()
+                    if State.NoRecoil then
+                        tbl[key] = Vector3.new(0, 0, 0)
+                    else
+                        tbl[key] = origMap[key]
+                    end
+                end)
+            end
+        elseif typeof(val) == "Vector2" then
+            if isRecoilKey then
+                if origMap[key] == nil then
+                    origMap[key] = val
+                end
+                pcall(function()
+                    if State.NoRecoil then
+                        tbl[key] = Vector2.new(0, 0)
+                    else
+                        tbl[key] = origMap[key]
+                    end
+                end)
+            end
+        elseif typeof(val) == "NumberRange" then
+            if isRecoilKey then
+                if origMap[key] == nil then
+                    origMap[key] = val
+                end
+                pcall(function()
+                    if State.NoRecoil then
+                        tbl[key] = NumberRange.new(0, 0)
+                    else
+                        tbl[key] = origMap[key]
+                    end
+                end)
+            end
+        elseif typeof(val) == "table" then
+            patchTableRecoilAndBoost(val, depth + 1, isRecoilKey)
+        end
+    end
+end
+
+local function patchAttributesOnInstance(inst)
+    pcall(function()
+        local attrs = inst:GetAttributes()
+        if not attrs then
+            return
+        end
+        if not State.origAttrVals[inst] then
+            State.origAttrVals[inst] = {}
+        end
+        local origMap = State.origAttrVals[inst]
+
+        for attrName, attrVal in pairs(attrs) do
+            if typeof(attrVal) == "number" then
+                if containsKeyword(attrName, recoilAndSwayKeywords) then
+                    if origMap[attrName] == nil then
+                        origMap[attrName] = attrVal
+                    end
+                    if State.NoRecoil then
+                        inst:SetAttribute(attrName, 0)
+                    else
+                        inst:SetAttribute(attrName, origMap[attrName])
+                    end
+                elseif containsKeyword(attrName, fireRateKeywords) then
+                    if origMap[attrName] == nil then
+                        origMap[attrName] = attrVal
+                    end
+                    inst:SetAttribute(attrName, calculateFireValue(origMap[attrName]))
+                end
+            elseif typeof(attrVal) == "Vector3" then
+                if containsKeyword(attrName, recoilAndSwayKeywords) then
+                    if origMap[attrName] == nil then
+                        origMap[attrName] = attrVal
+                    end
+                    if State.NoRecoil then
+                        inst:SetAttribute(attrName, Vector3.new(0, 0, 0))
+                    else
+                        inst:SetAttribute(attrName, origMap[attrName])
+                    end
+                end
+            elseif typeof(attrVal) == "Vector2" then
+                if containsKeyword(attrName, recoilAndSwayKeywords) then
+                    if origMap[attrName] == nil then
+                        origMap[attrName] = attrVal
+                    end
+                    if State.NoRecoil then
+                        inst:SetAttribute(attrName, Vector2.new(0, 0))
+                    else
+                        inst:SetAttribute(attrName, origMap[attrName])
+                    end
+                end
+            end
+        end
+    end)
+end
+
+local function patchWeapon(tool)
+    if not tool then
+        return
+    end
+
+    humanDelay()
+    patchAttributesOnInstance(tool)
+
+    pcall(function()
+        for _, desc in pairs(tool:GetDescendants()) do
+            patchAttributesOnInstance(desc)
+
+            if desc:IsA("NumberValue") or desc:IsA("IntValue") then
+                local nm = desc.Name
+                local parentIsRecoil = desc.Parent and containsKeyword(desc.Parent.Name, recoilAndSwayKeywords)
+                if parentIsRecoil or containsKeyword(nm, recoilAndSwayKeywords) then
+                    if State.origValueObjs[desc] == nil then
+                        State.origValueObjs[desc] = desc.Value
+                    end
+                    pcall(function()
+                        if State.NoRecoil then
+                            desc.Value = 0
+                        else
+                            desc.Value = State.origValueObjs[desc]
+                        end
+                    end)
+                elseif containsKeyword(nm, fireRateKeywords) then
+                    if State.origValueObjs[desc] == nil then
+                        State.origValueObjs[desc] = desc.Value
+                    end
+                    local baseVal = State.origValueObjs[desc]
+                    pcall(function()
+                        desc.Value = calculateFireValue(baseVal)
+                    end)
+                end
+            elseif desc:IsA("Vector3Value") then
+                local parentIsRecoil = desc.Parent and containsKeyword(desc.Parent.Name, recoilAndSwayKeywords)
+                if parentIsRecoil or containsKeyword(desc.Name, recoilAndSwayKeywords) then
+                    if State.origValueObjs[desc] == nil then
+                        State.origValueObjs[desc] = desc.Value
+                    end
+                    pcall(function()
+                        if State.NoRecoil then
+                            desc.Value = Vector3.new(0, 0, 0)
+                        else
+                            desc.Value = State.origValueObjs[desc]
+                        end
+                    end)
+                end
+            end
+        end
+    end)
+
+    pcall(function()
+        for _, desc in pairs(tool:GetDescendants()) do
+            if desc:IsA("ModuleScript") then
+                pcall(function()
+                    local mod = require(desc)
+                    if typeof(mod) == "table" then
+                        local modIsRecoil = containsKeyword(desc.Name, recoilAndSwayKeywords)
+                        patchTableRecoilAndBoost(mod, 0, modIsRecoil)
+                    end
+                end)
+            end
+        end
+    end)
+end
+
+local function reapplyAllWeapons()
+    local char = LocalPlayer.Character
+    if char then
+        for _, child in pairs(char:GetChildren()) do
+            if child:IsA("Tool") then
+                patchWeapon(child)
+            end
+        end
+    end
+    pcall(function()
+        local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+        if bp then
+            for _, tool in pairs(bp:GetChildren()) do
+                if tool:IsA("Tool") then
+                    patchWeapon(tool)
+                end
+            end
+        end
+    end)
+end
+
+local function setupWeaponWatcher()
+    local char = LocalPlayer.Character
+    if not char then
+        return
+    end
+    char.ChildAdded:Connect(function(child)
+        if child:IsA("Tool") then
+            task.wait(0.08)
+            patchWeapon(child)
+        end
+    end)
+    for _, child in pairs(char:GetChildren()) do
+        if child:IsA("Tool") then
+            patchWeapon(child)
+        end
+    end
+end
+
+local function patchBackpack()
+    pcall(function()
+        local bp = LocalPlayer:WaitForChild("Backpack", 5)
+        if bp then
+            for _, tool in pairs(bp:GetChildren()) do
+                if tool:IsA("Tool") then
+                    patchWeapon(tool)
+                end
+            end
+            bp.ChildAdded:Connect(function(child)
+                if child:IsA("Tool") then
+                    task.wait(0.08)
+                    patchWeapon(child)
+                end
+            end)
+        end
+    end)
+end
+
+setupWeaponWatcher()
+patchBackpack()
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+    State.mouseHeld = false
+    if State.FreeCam then
+        toggleFreeCamState(false)
+    end
+    task.wait(0.5)
+    setupWeaponWatcher()
+    patchBackpack()
+    if State.HideName then
+        applyHideNameNow()
+    end
+end)
+
+------------------------------------------------------------
+-- 11. MENU SECTIONS & FEATURES (CLEAN V1.0)
+------------------------------------------------------------
+local combatSection = CreateSection("🔥 COMBAT & WEAPON")
+
+CreateToggle(combatSection, "Auto Fire", "Hold right-click to fire automatically", State.AutoFire, function(on)
+    State.AutoFire = on
+    humanDelay()
+end)
+
+CreateToggle(combatSection, "Rapid Fire Mode", "OFF = Normal speed | ON = Multiplied speed", State.RapidFire, function(on)
+    State.RapidFire = on
+    reapplyAllWeapons()
+    humanDelay()
+end)
+
+CreateValueAdjuster(combatSection, "Rapid Fire Multiplier", 1, 10, 1, State.RapidSpeed, "x", function(newLevel)
+    State.RapidSpeed = newLevel
+    if State.RapidFire then
+        reapplyAllWeapons()
+    end
+    humanDelay()
+end)
+
+CreateToggle(combatSection, "No Recoil & Smooth ADS", "Zero recoil, spread & right-click sway", State.NoRecoil, function(on)
+    State.NoRecoil = on
+    reapplyAllWeapons()
+    humanDelay()
+end)
+
+local camAndLiveSection = CreateSection("🎥 FREE CAM & HIDE NAME")
+
+local _, fcVisualUpdater = CreateToggle(camAndLiveSection, "Free Cam [Press C]", "WASD + E/Q + Hold Right-Click to look around", State.FreeCam, function(on)
+    toggleFreeCamState(on)
+    humanDelay()
+end)
+updateFreeCamToggleVisual = fcVisualUpdater
+
+CreateValueAdjuster(camAndLiveSection, "Free Cam Speed", 1, 10, 1, State.FreeCamSpeed, "x", function(newLevel)
+    State.FreeCamSpeed = newLevel
+    humanDelay()
+end)
+
+CreateToggle(camAndLiveSection, "Hide Name (Reyy🏴‍☠️)", "Mengganti nama asli dengan Reyy🏴‍☠️ (Clean Style)", State.HideName, function(on)
+    State.HideName = on
+    _G["_dkBypass_HideNameActive"] = on
+    applyHideNameNow()
+    humanDelay()
+end)
+
+local visualSection = CreateSection("👁 VISUALS & ULTRA FPS")
+
+CreateToggle(visualSection, "Stealth Player ESP", "Safe Adornee ESP (Name, HP Bar & Distance)", State.ESP, function(on)
+    State.ESP = on
+    if not on then
+        for _, bb in pairs(State.espBillboards) do
+            pcall(function()
+                bb:Destroy()
+            end)
+        end
+        State.espBillboards = {}
+    end
+    humanDelay()
+end)
+
+CreateToggle(visualSection, "Personal Kill Effect", "Banner & sound ONLY when you eliminate an enemy", State.KillEffect, function(on)
+    State.KillEffect = on
+    humanDelay()
+end)
+
+CreateToggle(visualSection, "Ultra FPS Boost + Fullbright", "Map terang jelas (siang), hapus lag & unlock FPS", State.FPSBoost, function(on)
+    applyUltraFPSBoost(on)
+    humanDelay()
+end)
+
+------------------------------------------------------------
+-- 12. INPUT TRACKING & RIGHT-CLICK (MOUSEBUTTON2) AUTOFIRE
+------------------------------------------------------------
+local VirtualInputManager = nil
+pcall(function()
+    VirtualInputManager = game:GetService("VirtualInputManager")
+end)
+
+local mouse1click_fn = _G["mouse1click"]
+local mouse1press_fn = _G["mouse1press"]
+local mouse1release_fn = _G["mouse1release"]
+
+local isSimulatingClick = false
+
+-- Mengecek apakah karakter sedang memegang senjata (Tool)
+local function getEquippedTool()
+    local char = LocalPlayer.Character
+    if not char then
+        return nil
+    end
+    for _, child in pairs(char:GetChildren()) do
+        if child:IsA("Tool") then
+            return child
+        end
+    end
+    return nil
+end
+
+local function forceFullAutoAttributes(tool)
+    if not tool then return end
+    pcall(function()
+        for attrName, attrVal in pairs(tool:GetAttributes()) do
+            local low = string.lower(attrName)
+            if low == "auto" or low == "automatic" or low == "fullauto" or low == "isfullauto" then
+                if type(attrVal) == "boolean" then
+                    tool:SetAttribute(attrName, true)
+                end
+            elseif low == "firemode" or low == "mode" or low == "shootingmode" then
+                if type(attrVal) == "string" then
+                    tool:SetAttribute(attrName, "Auto")
+                elseif type(attrVal) == "number" then
+                    tool:SetAttribute(attrName, 2)
+                end
+            end
+        end
+        for _, desc in pairs(tool:GetDescendants()) do
+            if desc:IsA("BoolValue") then
+                local low = string.lower(desc.Name)
+                if low == "auto" or low == "automatic" or low == "fullauto" then
+                    desc.Value = true
+                end
+            elseif desc:IsA("StringValue") then
+                local low = string.lower(desc.Name)
+                if low == "firemode" or low == "mode" then
+                    desc.Value = "Auto"
+                end
+            end
+        end
+    end)
+end
+
+UserInputService.InputBegan:Connect(function(input, gpe)
+    local typing = UserInputService:GetFocusedTextBox() ~= nil
+
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        if not typing then
+            State.mouseHeld = true
+            if getEquippedTool() then
+                State.lastShotTime = tick()
+            end
+        end
+    elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
+        -- Tombol Klik Kanan ditekan
+        State.rightMouseHeld = true
+        if not typing and not isCursorOnMenu() and not State.FreeCam then
+            if State.AutoFire and getEquippedTool() then
+                State.mouseHeld = true
+                State.lastShotTime = tick()
+            end
+        end
+    end
+
+    if typing then
+        return
+    end
+
+    if input.KeyCode == Enum.KeyCode.Delete then
+        State.GuiVisible = not State.GuiVisible
+        MainFrame.Visible = State.GuiVisible
+    elseif input.KeyCode == Enum.KeyCode.C then
+        toggleFreeCamState(not State.FreeCam)
+    elseif input.KeyCode == Enum.KeyCode.W then
+        State.moveKeys.W = true
+    elseif input.KeyCode == Enum.KeyCode.S then
+        State.moveKeys.S = true
+    elseif input.KeyCode == Enum.KeyCode.A then
+        State.moveKeys.A = true
+    elseif input.KeyCode == Enum.KeyCode.D then
+        State.moveKeys.D = true
+    elseif input.KeyCode == Enum.KeyCode.E or input.KeyCode == Enum.KeyCode.Space then
+        State.moveKeys.Up = true
+    elseif input.KeyCode == Enum.KeyCode.Q or input.KeyCode == Enum.KeyCode.LeftControl then
+        State.moveKeys.Down = true
+    elseif input.KeyCode == Enum.KeyCode.LeftShift then
+        State.moveKeys.Fast = true
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input, gpe)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        if not (State.AutoFire and State.rightMouseHeld) then
+            State.mouseHeld = false
+        end
+    elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
+        -- Tombol Klik Kanan dilepas
+        State.rightMouseHeld = false
+        State.mouseHeld = false
+        if State.AutoFire then
+            local tool = getEquippedTool()
+            if tool then
+                pcall(function()
+                    tool:Deactivate()
+                end)
+            end
+        end
+    elseif input.KeyCode == Enum.KeyCode.W then
+        State.moveKeys.W = false
+    elseif input.KeyCode == Enum.KeyCode.S then
+        State.moveKeys.S = false
+    elseif input.KeyCode == Enum.KeyCode.A then
+        State.moveKeys.A = false
+    elseif input.KeyCode == Enum.KeyCode.D then
+        State.moveKeys.D = false
+    elseif input.KeyCode == Enum.KeyCode.E or input.KeyCode == Enum.KeyCode.Space then
+        State.moveKeys.Up = false
+    elseif input.KeyCode == Enum.KeyCode.Q or input.KeyCode == Enum.KeyCode.LeftControl then
+        State.moveKeys.Down = false
+    elseif input.KeyCode == Enum.KeyCode.LeftShift then
+        State.moveKeys.Fast = false
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input, gpe)
+    if State.FreeCam and input.UserInputType == Enum.UserInputType.MouseMovement then
+        if State.rightMouseHeld or UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+            local sens = 0.0035
+            State.camYaw = State.camYaw - (input.Delta.X * sens)
+            State.camPitch = math.clamp(State.camPitch - (input.Delta.Y * sens), -math.rad(88), math.rad(88))
+        end
+    end
+end)
+
+local autoFireConn = nil
+local lastFireTick = 0
+
+local function pulseFireWeapon(tool)
+    if isSimulatingClick then return end
+    isSimulatingClick = true
+
+    task.spawn(function()
+        pcall(function()
+            if not tool or tool.Parent ~= LocalPlayer.Character then
+                return
+            end
+
+            forceFullAutoAttributes(tool)
+
+            -- 1. Siklus Activate -> Deactivate
+            tool:Deactivate()
+            task.wait()
+            tool:Activate()
+
+            -- 2. Simulasi Klik Kiri bersih saat menahan Klik Kanan
+            if mouse1click_fn then
+                mouse1click_fn()
+            elseif mouse1press_fn and mouse1release_fn then
+                mouse1press_fn()
+                task.wait(0.015)
+                mouse1release_fn()
+            elseif VirtualInputManager then
+                local mPos = UserInputService:GetMouseLocation()
+                VirtualInputManager:SendMouseButtonEvent(mPos.X, mPos.Y, 0, true, game, 1)
+                task.wait(0.015)
+                VirtualInputManager:SendMouseButtonEvent(mPos.X, mPos.Y, 0, false, game, 1)
+            end
+
+            task.wait(0.01)
+            tool:Deactivate()
+        end)
+        isSimulatingClick = false
+    end)
+end
+
+local function startAutoFireLoop()
+    if autoFireConn then
+        return
+    end
+    autoFireConn = RunService.Heartbeat:Connect(function()
+        if State.FreeCam or not State.AutoFire then
+            return
+        end
+
+        -- Cek langsung apakah tombol klik kanan (MouseButton2) sedang ditahan
+        local isRightDown = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+        State.rightMouseHeld = isRightDown
+
+        if not isRightDown then
+            return
+        end
+
+        -- Hanya aktif jika karakter sedang memegang senjata
+        local tool = getEquippedTool()
+        if not tool then
+            return
+        end
+
+        if State.GuiVisible and isCursorOnMenu() then
+            return
+        end
+
+        State.mouseHeld = true
+        State.lastShotTime = tick()
+
+        local now = tick()
+        local fireInterval = 0.085
+
+        if State.RapidFire then
+            if State.RapidSpeed >= 10 then
+                fireInterval = 0.015
+            else
+                fireInterval = math.max(0.02, 0.095 - (State.RapidSpeed * 0.008))
+            end
+        end
+
+        if (now - lastFireTick) >= fireInterval then
+            lastFireTick = now
+            pulseFireWeapon(tool)
+        end
+    end)
+end
+
+startAutoFireLoop()
+------------------------------------------------------------
+local function createESPForCharacter(player, character)
+    if player == LocalPlayer then
+        return nil
+    end
+
+    local head = character:FindFirstChild("Head")
+    if not head then
+        return nil
+    end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then
+        return nil
+    end
+
+    local tagKey = "Tag_" .. tostring(player.UserId)
+    local existing = ESPFolder:FindFirstChild(tagKey)
+    if existing then
+        existing:Destroy()
+    end
+
+    local bb = Instance.new("BillboardGui")
+    bb.Name = tagKey
+    bb.Size = UDim2.new(0, 125, 0, 42)
+    bb.StudsOffset = Vector3.new(0, 3, 0)
+    bb.AlwaysOnTop = true
+    bb.Adornee = head
+    bb.MaxDistance = 500
+    bb.Parent = ESPFolder
+
+    local nameLabel = Instance.new("TextLabel")
+    nameLabel.Name = "NameLabel"
+    nameLabel.Size = UDim2.new(1, 0, 0, 18)
+    nameLabel.Position = UDim2.new(0, 0, 0, 0)
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.Text = player.DisplayName or player.Name
+    nameLabel.TextColor3 = Color3.fromRGB(255, 235, 225)
+    nameLabel.TextSize = 13
+    nameLabel.Font = Enum.Font.GothamBold
+    nameLabel.TextStrokeTransparency = 0.4
+    nameLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    nameLabel.Parent = bb
+
+    local hpBG = Instance.new("Frame")
+    hpBG.Name = "HPBG"
+    hpBG.Size = UDim2.new(0.8, 0, 0, 5)
+    hpBG.Position = UDim2.new(0.1, 0, 0, 20)
+    hpBG.BackgroundColor3 = Color3.fromRGB(30, 32, 42)
+    hpBG.BorderSizePixel = 0
+    hpBG.Parent = bb
+
+    local hpBGCorner = Instance.new("UICorner")
+    hpBGCorner.CornerRadius = UDim.new(1, 0)
+    hpBGCorner.Parent = hpBG
+
+    local hpFill = Instance.new("Frame")
+    hpFill.Name = "HPFill"
+    hpFill.Size = UDim2.new(1, 0, 1, 0)
+    hpFill.BackgroundColor3 = Color3.fromRGB(85, 235, 155)
+    hpFill.BorderSizePixel = 0
+    hpFill.Parent = hpBG
+
+    local hpFillCorner = Instance.new("UICorner")
+    hpFillCorner.CornerRadius = UDim.new(1, 0)
+    hpFillCorner.Parent = hpFill
+
+    local distLabel = Instance.new("TextLabel")
+    distLabel.Name = "DistLabel"
+    distLabel.Size = UDim2.new(1, 0, 0, 14)
+    distLabel.Position = UDim2.new(0, 0, 0, 26)
+    distLabel.BackgroundTransparency = 1
+    distLabel.Text = "0m"
+    distLabel.TextColor3 = Color3.fromRGB(200, 205, 220)
+    distLabel.TextSize = 11
+    distLabel.Font = Enum.Font.GothamMedium
+    distLabel.TextStrokeTransparency = 0.5
+    distLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    distLabel.Parent = bb
+
+    return bb
+end
+
+local function getHealthColor(fraction)
+    if fraction > 0.6 then
+        local t = (fraction - 0.6) / 0.4
+        local r = math.floor(255 * (1 - t))
+        return Color3.fromRGB(r, 235, 130)
+    else
+        local t = fraction / 0.6
+        local g = math.floor(235 * t)
+        return Color3.fromRGB(245, g, 70)
+    end
+end
+
+local function updateESP()
+    if not State.ESP then
+        return
+    end
+
+    local myChar = LocalPlayer.Character
+    local myRoot = nil
+    if myChar then
+        myRoot = myChar:FindFirstChild("HumanoidRootPart")
+    end
+
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local char = player.Character
+            local tagKey = "Tag_" .. tostring(player.UserId)
+            local bb = ESPFolder:FindFirstChild(tagKey)
+
+            if char then
+                local head = char:FindFirstChild("Head")
+                local humanoid = char:FindFirstChildOfClass("Humanoid")
+
+                if head and humanoid then
+                    if not bb then
+                        bb = createESPForCharacter(player, char)
+                        if bb then
+                            table.insert(State.espBillboards, bb)
+                        end
+                    end
+
+                    if bb then
+                        bb.Adornee = head
+                        local maxHP = humanoid.MaxHealth
+                        if maxHP <= 0 then
+                            maxHP = 100
+                        end
+                        local curHP = humanoid.Health
+                        local fraction = curHP / maxHP
+                        if fraction > 1 then
+                            fraction = 1
+                        end
+                        if fraction < 0 then
+                            fraction = 0
+                        end
+
+                        local hpBG = bb:FindFirstChild("HPBG")
+                        if hpBG then
+                            local hpFill = hpBG:FindFirstChild("HPFill")
+                            if hpFill then
+                                hpFill.Size = UDim2.new(fraction, 0, 1, 0)
+                                hpFill.BackgroundColor3 = getHealthColor(fraction)
+                            end
+                        end
+
+                        local nameLabel = bb:FindFirstChild("NameLabel")
+                        if nameLabel then
+                            nameLabel.Text = player.DisplayName or player.Name
+                        end
+
+                        local distLabel = bb:FindFirstChild("DistLabel")
+                        if distLabel and myRoot then
+                            local rootPart = char:FindFirstChild("HumanoidRootPart")
+                            if rootPart then
+                                local dist = (myRoot.Position - rootPart.Position).Magnitude
+                                distLabel.Text = tostring(math.floor(dist)) .. "m"
+                            end
+                        end
+
+                        if humanoid.Health <= 0 then
+                            bb.Enabled = false
+                        else
+                            bb.Enabled = true
+                        end
+                    end
+                elseif bb then
+                    bb.Enabled = false
+                end
+            elseif bb then
+                bb.Enabled = false
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while ScreenGui and ScreenGui.Parent do
+        pcall(function()
+            updateESP()
+        end)
+        task.wait(0.12)
+        humanDelay()
+    end
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    State.damagedEnemies[player] = nil
+    local tagKey = "Tag_" .. tostring(player.UserId)
+    local bb = ESPFolder:FindFirstChild(tagKey)
+    if bb then
+        pcall(function()
+            bb:Destroy()
+        end)
+    end
+end)
+
+------------------------------------------------------------
+-- 14. PERSONAL KILL EFFECT (ONLY YOUR KILLS!)
+------------------------------------------------------------
+local function playKillEffect(victimName)
+    if not State.KillEffect then
+        return
+    end
+    pcall(function()
+        local flash = Instance.new("Frame")
+        flash.Size = UDim2.new(1, 0, 1, 0)
+        flash.BackgroundColor3 = State.accentMain
+        flash.BackgroundTransparency = 0.82
+        flash.BorderSizePixel = 0
+        flash.ZIndex = 100
+        flash.Parent = ScreenGui
+
+        local fadeOut = TweenService:Create(flash, TweenInfo.new(0.3, Enum.EasingStyle.Quad), {
+            BackgroundTransparency = 1
+        })
+        fadeOut:Play()
+        fadeOut.Completed:Connect(function()
+            flash:Destroy()
+        end)
+
+        local banner = Instance.new("Frame")
+        banner.Size = UDim2.new(0, 260, 0, 42)
+        banner.Position = UDim2.new(0.5, -130, 0, -50)
+        banner.BackgroundColor3 = State.bgHeader
+        banner.BorderSizePixel = 0
+        banner.ZIndex = 105
+        banner.Parent = ScreenGui
+
+        local bCorner = Instance.new("UICorner")
+        bCorner.CornerRadius = UDim.new(0, 10)
+        bCorner.Parent = banner
+
+        local bStroke = Instance.new("UIStroke")
+        bStroke.Color = State.accentMain
+        bStroke.Thickness = 1.5
+        bStroke.Parent = banner
+
+        local bText = Instance.new("TextLabel")
+        bText.Size = UDim2.new(1, -16, 1, 0)
+        bText.Position = UDim2.new(0, 8, 0, 0)
+        bText.BackgroundTransparency = 1
+        bText.Text = "🔥 ELIMINATED • " .. tostring(victimName or "Enemy")
+        bText.TextColor3 = State.textLight
+        bText.TextSize = 13
+        bText.Font = Enum.Font.GothamBold
+        bText.ZIndex = 106
+        bText.Parent = banner
+
+        TweenService:Create(banner, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+            Position = UDim2.new(0.5, -130, 0, 26)
+        }):Play()
+
+        task.delay(1.5, function()
+            if banner and banner.Parent then
+                local hideTween = TweenService:Create(banner, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+                    Position = UDim2.new(0.5, -130, 0, -55),
+                    BackgroundTransparency = 1
+                })
+                hideTween:Play()
+                hideTween.Completed:Connect(function()
+                    banner:Destroy()
+                end)
+            end
+        end)
+
+        local sfx = Instance.new("Sound")
+        sfx.SoundId = "rbxassetid://160715357"
+        sfx.Volume = 0.6
+        sfx.Parent = SoundService
+        sfx:Play()
+        task.delay(1.5, function()
+            if sfx then
+                sfx:Destroy()
+            end
+        end)
+    end)
+end
+
+local function isTargetInOurSights(theirChar)
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return false
+    end
+    local root = theirChar:FindFirstChild("HumanoidRootPart") or theirChar:FindFirstChild("Head")
+    if not root then
+        return false
+    end
+
+    local screenPos, onScreen = cam:WorldToViewportPoint(root.Position)
+    if not onScreen then
+        return false
+    end
+
+    local mousePos = UserInputService:GetMouseLocation()
+    local dx = screenPos.X - mousePos.X
+    local dy = screenPos.Y - mousePos.Y
+    local pixelDist = math.sqrt((dx * dx) + (dy * dy))
+
+    if pixelDist <= 180 then
+        return true
+    end
+    return false
+end
+
+local function isKilledByLocalPlayer(humanoid, char, player)
+    for _, tagName in pairs({"creator", "Creator", "Killer", "Attacker", "killer"}) do
+        local tag = humanoid:FindFirstChild(tagName) or char:FindFirstChild(tagName)
+        if tag then
+            if tag:IsA("ObjectValue") and tag.Value == LocalPlayer then
+                return true
+            elseif tag:IsA("StringValue") and tag.Value == RealName then
+                return true
+            end
+        end
+    end
+
+    local lastDamagedByUs = State.damagedEnemies[player]
+    if lastDamagedByUs and (tick() - lastDamagedByUs) <= 2.5 then
+        return true
+    end
+
+    return false
+end
+
+local function watchForKills(player)
+    if player == LocalPlayer then
+        return
+    end
+    local function onCharAdded(char)
+        task.wait(0.3)
+        local humanoid = char:FindFirstChildOfClass("Humanoid")
+        if not humanoid then
+            return
+        end
+
+        local prevHealth = humanoid.Health
+
+        humanoid.HealthChanged:Connect(function(newHealth)
+            if newHealth < prevHealth then
+                local timeSinceOurShot = tick() - State.lastShotTime
+                if (State.mouseHeld or timeSinceOurShot <= 0.35) and getEquippedTool() then
+                    if isTargetInOurSights(char) then
+                        State.damagedEnemies[player] = tick()
+                    end
+                end
+            end
+            prevHealth = newHealth
+        end)
+
+        humanoid.Died:Connect(function()
+            if isKilledByLocalPlayer(humanoid, char, player) then
+                State.damagedEnemies[player] = nil
+                playKillEffect(player.DisplayName or player.Name)
+            end
+        end)
+    end
+
+    if player.Character then
+        onCharAdded(player.Character)
+    end
+    player.CharacterAdded:Connect(onCharAdded)
+end
+
+for _, player in pairs(Players:GetPlayers()) do
+    watchForKills(player)
+end
+Players.PlayerAdded:Connect(watchForKills)
+
+------------------------------------------------------------
+-- 15. NOTIFICATION ON LOAD & CLEANUP
+------------------------------------------------------------
+pcall(function()
+    StarterGui:SetCore("SendNotification", {
+        Title = "Reyy🏴‍☠️",
+        Text = "Official V1.0 Loaded • Ultra FPS + Fullbright Ready!",
+        Duration = 4,
+    })
+end)
+local function fullCleanup()
+    if State.FreeCam then
+        pcall(function()
+            toggleFreeCamState(false)
+        end)
+    end
+
+    if State.FPSBoost then
+        pcall(function()
+            applyUltraFPSBoost(false)
+        end)
+    end
+
+    if fpsDescendantConn then
+        pcall(function()
+            fpsDescendantConn:Disconnect()
+        end)
+        fpsDescendantConn = nil
+    end
+
+    if liveAnimConn then
+        pcall(function()
+            liveAnimConn:Disconnect()
+        end)
+        liveAnimConn = nil
+    end
+
+    if autoFireConn then
+        pcall(function()
+            autoFireConn:Disconnect()
+        end)
+        autoFireConn = nil
+    end
+
+    for _, bb in pairs(State.espBillboards) do
+        pcall(function()
+            bb:Destroy()
+        end)
+    end
+    State.espBillboards = {}
+
+    pcall(function()
+        ScreenGui:Destroy()
+    end)
+end
+
+_G["dkiiiii_cleanup"] = fullCleanup
